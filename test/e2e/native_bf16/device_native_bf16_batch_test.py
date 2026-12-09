@@ -16,6 +16,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 
@@ -413,7 +414,9 @@ def main(argv=None):
     for case in cases:
         target = out / case.name
         profile = target / "profile"
-        require(not profile.exists(), f"profile already exists: {profile}; use a fresh output directory")
+        # Remove a previous run's profile so validate_profile cannot pass on
+        # stale files when this run writes none.
+        shutil.rmtree(profile, ignore_errors=True)
         output = target / "output.bin"
         output.unlink(missing_ok=True)
         command = [args.iree_run_module, "--device=tenstorrent", f"--module={module}",
