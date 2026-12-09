@@ -1,0 +1,24 @@
+# Excerpt of D2M's ttmetal output for ttir.matmul + ttir.relu, 256x4096x256 BF16
+# (matmul_relu_256x4096x256.ttir.mlir), tt-mlir f9dc1b3e5, compiled with
+#   ttmlir-opt --ttir-to-ttmetal-pipeline="system-desc-path=<P100A> set-math-fidelity=HiFi4
+#     default-input-memspace=dram default-output-memspace=dram"
+# 2026-11-17. Line numbers refer to the full output; long lines are cut at 200 characters.
+# The matmul program (third enqueue_program) runs two reader kernels with four local
+# semaphores. Each reader kernel contains a DRAM read (async_read) and a multicast write
+# to other cores (async_write_multicast), with semaphore waits, multicast semaphore sets
+# and semaphore increments around them.
+   40: "ttmetal.enqueue_program"(%514, %519, %524, %528, %529, %530, %531, %525, %526, %527) <{cb_ports = array<i64: 0, 1, 2>, kernelConfigs = [#ttmetal.noc_config<@datamovement_kernel6, #ttmetal.core_range<
+  370: "func.func"() <{function_type = () -> (), sym_name = "datamovement_kernel6", sym_visibility = "private"}> ({
+  533: "emitc.verbatim"(%289, %257, %290, %291) <{value = "noc1.async_read(dram_ep, CoreLocalMem<uint32_t>({}), {}, {{.bank_id = static_cast<uint32_t>({}), .addr = static_cast<uint32_t>({})}, {{});"}> : (i32
+  540: "emitc.call_opaque"(%292, %259) <{callee = "experimental::semaphore_wait"}> : (!emitc.ptr<!emitc.opaque<"tt_l1_ptr uint32_t">>, !emitc.size_t) -> ()
+  559: "emitc.verbatim"(%293, %257, %253, %296, %297, %296, %295, %294) <{value = "noc1.async_write_multicast(CoreLocalMem<uint32_t>({}), mcast_ep, {}, {}, {{} , noc_traits_t<MulticastEndpoint>::dst_args_mca
+  571: "emitc.call_opaque"(%265, %298, %253) <{callee = "noc_semaphore_set_multicast"}> : (i32, i64, i32) -> ()
+  586: "emitc.call_opaque"(%283, %262, %256) <{callee = "noc_semaphore_inc"}> : (i64, !emitc.size_t, i8) -> ()
+  592: "emitc.call_opaque"(%284, %262) <{callee = "experimental::semaphore_wait"}> : (!emitc.ptr<!emitc.opaque<"tt_l1_ptr uint32_t">>, !emitc.size_t) -> ()
+  619: "func.func"() <{function_type = () -> (), sym_name = "datamovement_kernel7", sym_visibility = "private"}> ({
+  730: "emitc.verbatim"(%199, %178, %200, %201) <{value = "noc0.async_read(dram_ep, CoreLocalMem<uint32_t>({}), {}, {{.bank_id = static_cast<uint32_t>({}), .addr = static_cast<uint32_t>({})}, {{});"}> : (i32
+  737: "emitc.call_opaque"(%202, %180) <{callee = "experimental::semaphore_wait"}> : (!emitc.ptr<!emitc.opaque<"tt_l1_ptr uint32_t">>, !emitc.size_t) -> ()
+  756: "emitc.verbatim"(%203, %178, %176, %206, %205, %207, %205, %204) <{value = "noc0.async_write_multicast(CoreLocalMem<uint32_t>({}), mcast_ep, {}, {}, {{} , noc_traits_t<MulticastEndpoint>::dst_args_mca
+  768: "emitc.call_opaque"(%185, %208, %176) <{callee = "noc_semaphore_set_multicast"}> : (i32, i64, i32) -> ()
+  783: "emitc.call_opaque"(%193, %183, %177) <{callee = "noc_semaphore_inc"}> : (i64, !emitc.size_t, i8) -> ()
+  789: "emitc.call_opaque"(%194, %183) <{callee = "experimental::semaphore_wait"}> : (!emitc.ptr<!emitc.opaque<"tt_l1_ptr uint32_t">>, !emitc.size_t) -> ()

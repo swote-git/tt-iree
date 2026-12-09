@@ -290,6 +290,10 @@ LogicalResult TenstorrentTargetBackend::serializeExecutable(
 
 ### Workgroup to Core Mapping
 
+> The sketch below is the original PoC design. For the current mapping, IREE's
+> workgroup semantics and the measured TT-Metal behavior, see
+> [IREE Dispatch and Workgroup on Tenstorrent](dispatch-workgroup-model.md).
+
 ```cpp
 // Map IREE workgroups to Tensix core grid
 CoreRange calculateCoreRange(

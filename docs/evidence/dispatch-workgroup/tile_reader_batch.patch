@@ -1,0 +1,70 @@
+diff --git a/compiler/plugins/target/tenstorrent/TenstorrentNativeKernels.cpp b/compiler/plugins/target/tenstorrent/TenstorrentNativeKernels.cpp
+index 476c865..1fbef6d 100644
+--- a/compiler/plugins/target/tenstorrent/TenstorrentNativeKernels.cpp
++++ b/compiler/plugins/target/tenstorrent/TenstorrentNativeKernels.cpp
+@@ -1852,6 +1852,11 @@ generateBF16NativeMatrix(const tt_iree_ttex_entry_point_desc_t &geometry,
+       std::ostringstream reader;
+       reader << common << tileTransferSource() << R"kernel(
+ // native-v21: face-ordered operand tiles stream straight into the CBs.
++// Reads of several K blocks share one barrier so DRAM latency overlaps; the
++// batch fills at most half of each operand CB, so the next batch streams in
++// while compute consumes this one. It divides both the K tile count and the
++// CB page count, so every batch is contiguous in the CB ring. A runtime with
++// 2-page operand CBs gets batches of one block.
+ void kernel_main() {
+   CircularBuffer tile_a(tt::CBIndex::c_0), tile_b(tt::CBIndex::c_1), stage_cb(tt::CBIndex::c_8);
+   stage_cb.reserve_back(1);
+@@ -1861,19 +1866,29 @@ void kernel_main() {
+   uint32_t a_base=get_arg_val<uint32_t>(1), b_base=get_arg_val<uint32_t>(3);
+   uint32_t m_start=get_arg_val<uint32_t>(28), n_start=get_arg_val<uint32_t>(29);
+   uint32_t m_count=get_arg_val<uint32_t>(30), n_count=get_arg_val<uint32_t>(31);
++  uint32_t pages=get_local_cb_interface(tt::CBIndex::c_0).fifo_num_pages;
++  if(get_local_cb_interface(tt::CBIndex::c_1).fifo_num_pages<pages)
++    pages=get_local_cb_interface(tt::CBIndex::c_1).fifo_num_pages;
++  uint32_t batch=1;
++)kernel" << "  for(uint32_t b=pages/2u;b>1u;--b) if(" << kTiles
++             << "u%b==0 && pages%b==0) { batch=b; break; }\n"
++             << R"kernel(
+   for(uint32_t tm=0;tm<m_count;++tm) for(uint32_t tn=0;tn<n_count;++tn)
+-)kernel" << "  for(uint32_t block=0;block<" << kTiles << "u;++block) {\n"
++)kernel" << "  for(uint32_t block=0;block<" << kTiles << "u;block+=batch) {\n"
+              << "    uint32_t a_tile=(m_start+tm)*" << kTiles
+              << "u+block, b_tile=(n_start+tn)*" << kTiles << "u+block;\n"
+              << mark(kRdCbWait) << R"kernel(
+-    tile_a.reserve_back(1); tile_b.reserve_back(1);
++    tile_a.reserve_back(batch); tile_b.reserve_back(batch);
+ )kernel" << mark(kRdNocIssue) << R"kernel(
+-    fetch_tile(a_buf,a_base+a_tile*2048u,tile_a.get_write_ptr(),stage);
+-    fetch_tile(b_buf,b_base+b_tile*2048u,tile_b.get_write_ptr(),stage);
++    const uint32_t wa=tile_a.get_write_ptr(), wb=tile_b.get_write_ptr();
++    for(uint32_t i=0;i<batch;++i) {
++      fetch_tile(a_buf,a_base+(a_tile+i)*2048u,wa+i*2048u,stage);
++      fetch_tile(b_buf,b_base+(b_tile+i)*2048u,wb+i*2048u,stage);
++    }
+ )kernel" << mark(kRdNocWait) << R"kernel(
+     noc_async_read_barrier();
+ )kernel" << mark(kRdOther) << R"kernel(
+-    tile_a.push_back(1); tile_b.push_back(1);
++    tile_a.push_back(batch); tile_b.push_back(batch);
+   }
+ }
+ )kernel";
+diff --git a/runtime/src/iree/hal/drivers/tenstorrent/tt_native_dispatch.inc b/runtime/src/iree/hal/drivers/tenstorrent/tt_native_dispatch.inc
+index 32ad8c4..20d5e79 100644
+--- a/runtime/src/iree/hal/drivers/tenstorrent/tt_native_dispatch.inc
++++ b/runtime/src/iree/hal/drivers/tenstorrent/tt_native_dispatch.inc
+@@ -121,9 +121,12 @@ static iree_status_t iree_hal_tt_execute_native_descriptor(
+     } else if (uses_tensix && bf16_native &&
+                params->ttex_version >= TT_IREE_TTEX_VERSION_22) {
+       // v22: FP32 output tiles (the BF16 packer would turn NaN into
+-      // infinity), 32 writer row windows, FP32 SFPU operand CBs.
++      // infinity), 32 writer row windows, FP32 SFPU operand CBs. The tile
++      // layout reader batches K blocks into half of a 16-page operand CB.
++      const uint32_t operand_pages =
++          matrix && tt_iree_ttex_is_tile_layout(t[0]->layout) ? 16 : 2;
+       for (uint8_t i : {0, 1})
+-        cb(i, tt::DataFormat::Float16_b, 2048, 2);
++        cb(i, tt::DataFormat::Float16_b, 2048, operand_pages);
+       cb(16, tt::DataFormat::Float32, 4096, 2);
+       for (uint8_t i : {8, 9})
+         cb(i, tt::DataFormat::UInt32, 4096, 1);

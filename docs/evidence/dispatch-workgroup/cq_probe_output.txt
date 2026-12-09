@@ -1,0 +1,18 @@
+# Output of cq_probe (docs/evidence/dispatch-workgroup/cq_probe.cc), TT-Metal
+# v0.75.0, Blackhole P100A, profiler off, 2026-11-17. TT-Metal/UMD log lines
+# are removed. An earlier version of the probe (sub-device rounds 0-1 only)
+# gave the same ordering and runtime-args results.
+worker grid 11x10
+[ordering] warmup                       n=2 delay=1000 cyc: in-order 2, saw stale counter 0, missing 0, final counter 2; enqueue calls 0.941 ms, until Finish 0.021 ms
+[ordering] same core                    n=16 delay=200000 cyc: in-order 16, saw stale counter 0, missing 0, final counter 16; enqueue calls 0.703 ms, until Finish 1.813 ms
+[ordering] alternating 2 cores          n=16 delay=200000 cyc: in-order 16, saw stale counter 0, missing 0, final counter 16; enqueue calls 0.699 ms, until Finish 1.816 ms
+[ordering] 8 distinct cores             n=16 delay=200000 cyc: in-order 16, saw stale counter 0, missing 0, final counter 16; enqueue calls 0.666 ms, until Finish 1.869 ms
+[runtime-args] slot 40: marker ok value 4000 seen 0
+[runtime-args] slot 41: marker ok value 4100 seen 4000
+[runtime-args] slot 42: marker ok value 4200 seen 4100
+[runtime-args] final counter 4200 (expected 4200 if all three runs kept their args)
+[sub-device] loaded 2 sub-devices: x [0,5) and [5,11)
+[sub-device] round 0 (default stall group): A(sd0, long) seen 0 value 500; B(sd1, short) seen 500 value 510; final counter 510 -> B waited for A
+[sub-device] round 1 (default stall group): A(sd0, long) seen 0 value 500; B(sd1, short) seen 500 value 510; final counter 510 -> B waited for A
+[sub-device] round 2 (own stall group): A(sd0, long) seen 0 value 500; B(sd1, short) seen 0 value 510; final counter 500 -> B ran while A was still running (overlap)
+[sub-device] round 3 (own stall group): A(sd0, long) seen 0 value 500; B(sd1, short) seen 0 value 510; final counter 500 -> B ran while A was still running (overlap)

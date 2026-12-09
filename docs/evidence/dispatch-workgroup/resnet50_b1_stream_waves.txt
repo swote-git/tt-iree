@@ -1,0 +1,32 @@
+# count_stream_waves.py on ResNet50 batch 1 (torchvision IMAGENET1K_V1, BF16,
+# exported by scripts/export_resnet50_bf16.py), compiled at tt-iree a0c6ca8 with
+#   iree-compile resnet50_input.mlirbc --compile-from=input --compile-to=stream \
+#     --iree-hal-target-backends=tenstorrent --iree-tenstorrent-device-id=p100a \
+#     --iree-tenstorrent-native-bf16-use-tensix=true
+# 2026-11-18. The dump without --iree-tenstorrent-native-bf16-use-tensix=true is
+# byte-identical.
+execute at line 2745: transient slab bytes ['4473856']
+  top-level ops: {'stream.cmd.fill': 1, 'stream.cmd.concurrent': 22, 'stream.cmd.dispatch': 32}
+  concurrent waves: 22; with >= 2 dispatches: 4
+    wave 0: {'stream.cmd.dispatch': 1, 'stream.cmd.fill': 1}
+    wave 1: {'stream.cmd.dispatch': 1, 'stream.cmd.fill': 1}
+    wave 2: {'stream.cmd.dispatch': 2}
+    wave 3: {'stream.cmd.dispatch': 1, 'stream.cmd.fill': 1}
+    wave 4: {'stream.cmd.dispatch': 1, 'stream.cmd.fill': 1}
+    wave 5: {'stream.cmd.dispatch': 1, 'stream.cmd.fill': 1}
+    wave 6: {'stream.cmd.dispatch': 2}
+    wave 7: {'stream.cmd.dispatch': 1, 'stream.cmd.fill': 1}
+    wave 8: {'stream.cmd.dispatch': 1, 'stream.cmd.fill': 1}
+    wave 9: {'stream.cmd.dispatch': 1, 'stream.cmd.fill': 1}
+    wave 10: {'stream.cmd.dispatch': 1, 'stream.cmd.fill': 1}
+    wave 11: {'stream.cmd.dispatch': 2}
+    wave 12: {'stream.cmd.dispatch': 1, 'stream.cmd.fill': 1}
+    wave 13: {'stream.cmd.dispatch': 1, 'stream.cmd.fill': 1}
+    wave 14: {'stream.cmd.dispatch': 1, 'stream.cmd.fill': 1}
+    wave 15: {'stream.cmd.dispatch': 1, 'stream.cmd.fill': 1}
+    wave 16: {'stream.cmd.dispatch': 1, 'stream.cmd.fill': 1}
+    wave 17: {'stream.cmd.dispatch': 1, 'stream.cmd.fill': 1}
+    wave 18: {'stream.cmd.dispatch': 2}
+    wave 19: {'stream.cmd.dispatch': 1, 'stream.cmd.fill': 1}
+    wave 20: {'stream.cmd.dispatch': 1, 'stream.cmd.fill': 1}
+    wave 21: {'stream.cmd.dispatch': 1, 'stream.cmd.fill': 1}

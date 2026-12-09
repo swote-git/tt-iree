@@ -1,0 +1,9 @@
+# TTNN ResNet50, batch 16, BF16 activations and weights, HiFi4, TT-Metal/TTNN v0.75.0,
+# Blackhole P100A, 2026-10-20, scripts/benchmark_ttnn_resnet50.py. Host timings include
+# host input/output transfer. The kernel sum is the per-op longest same-core kernel
+# interval summed over the 118 ops of one batch (device profiler run of the same day).
+mode,command_queues,metric,ms_per_batch
+profile,1,device kernel sum (mean of 5 batches),2.293162
+no trace,1,host single batch mean,7.898462
+trace,1,host single batch mean,3.140924
+trace,2,host stream mean,2.450345
