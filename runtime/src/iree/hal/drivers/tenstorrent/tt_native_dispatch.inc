@@ -94,9 +94,53 @@ static iree_status_t iree_hal_tt_execute_native_descriptor(
       (matrix && (cols > nt || rows > mt)))
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "native grid cannot partition dispatch");
+  // The writer's runtime args start with the buffer args too (see the per-core
+  // loop below).
+  const bool writer_has_buffer_args = (matrix && uses_tensix) || sfpu_vector;
+  auto *cache =
+      iree::hal::tenstorrent::NativeProgramCacheEnabled()
+          ? static_cast<iree::hal::tenstorrent::NativeProgramCache *>(
+                params->native_program_cache)
+          : nullptr;
   try {
     uint64_t start =
         stages ? iree::hal::tenstorrent::RuntimeProfiler::NowNs() : 0;
+    if (auto *entry = cache ? cache->Find(cols, rows) : nullptr) {
+      // Same export and grid: circular buffers, kernels and the per-core work
+      // partition are unchanged; only the buffer args (the first
+      // `partition_arg` runtime args of the reader and writer) can differ.
+      auto &program = entry->workload.get_programs().begin()->second;
+      program.set_runtime_id(iree::hal::tenstorrent::NextProgramRuntimeId());
+      if (stages)
+        stages->device_run_id = program.get_runtime_id();
+      if (entry->buffer_args != args) {
+        for (uint32_t r = 0; r < rows; ++r)
+          for (uint32_t c = 0; c < cols; ++c) {
+            tt::tt_metal::CoreCoord core{c, r};
+            auto rewrite = [&](tt::tt_metal::KernelHandle kernel) {
+              auto &runtime_args =
+                  tt::tt_metal::GetRuntimeArgs(program, kernel, core);
+              for (unsigned i = 0; i < partition_arg; ++i)
+                runtime_args[i] = args[i];
+            };
+            rewrite(entry->reader);
+            if (entry->writer_has_buffer_args)
+              rewrite(entry->writer);
+          }
+        entry->buffer_args = args;
+      }
+      if (stages)
+        stages->program_setup_ns +=
+            iree::hal::tenstorrent::RuntimeProfiler::NowNs() - start;
+      start = stages ? iree::hal::tenstorrent::RuntimeProfiler::NowNs() : 0;
+      tt::tt_metal::distributed::EnqueueMeshWorkload(*device->mesh_cq,
+                                                     entry->workload, true);
+      if (stages)
+        stages->enqueue_wait_ns +=
+            iree::hal::tenstorrent::RuntimeProfiler::NowNs() - start;
+      iree::hal::tenstorrent::ReadDeviceProfiler(device->mesh_device.get());
+      return iree_ok_status();
+    }
     auto program = tt::tt_metal::CreateProgram();
     program.set_runtime_id(iree::hal::tenstorrent::NextProgramRuntimeId());
     if (stages)
@@ -252,19 +296,36 @@ static iree_status_t iree_hal_tt_execute_native_descriptor(
         }
         tt::tt_metal::SetRuntimeArgs(program, reader, core, core_args);
       }
-    tt::tt_metal::distributed::MeshWorkload workload;
-    workload.add_program(tt::tt_metal::distributed::MeshCoordinateRange(
-                             device->mesh_device->shape()),
-                         std::move(program));
+    // With the cache on, the program lives in a new cache entry. The entry is
+    // added only after its first enqueue succeeds.
+    tt::tt_metal::distributed::MeshWorkload local_workload;
+    tt::tt_metal::distributed::MeshWorkload *workload = &local_workload;
+    std::unique_ptr<iree::hal::tenstorrent::NativeProgramCacheEntry> new_entry;
+    if (cache) {
+      new_entry =
+          std::make_unique<iree::hal::tenstorrent::NativeProgramCacheEntry>();
+      new_entry->cols = cols;
+      new_entry->rows = rows;
+      new_entry->reader = reader;
+      new_entry->writer = writer;
+      new_entry->writer_has_buffer_args = writer_has_buffer_args;
+      new_entry->buffer_args = args;
+      workload = &new_entry->workload;
+    }
+    workload->add_program(tt::tt_metal::distributed::MeshCoordinateRange(
+                              device->mesh_device->shape()),
+                          std::move(program));
     if (stages)
       stages->program_setup_ns +=
           iree::hal::tenstorrent::RuntimeProfiler::NowNs() - start;
     start = stages ? iree::hal::tenstorrent::RuntimeProfiler::NowNs() : 0;
-    tt::tt_metal::distributed::EnqueueMeshWorkload(*device->mesh_cq, workload,
+    tt::tt_metal::distributed::EnqueueMeshWorkload(*device->mesh_cq, *workload,
                                                    true);
     if (stages)
       stages->enqueue_wait_ns +=
           iree::hal::tenstorrent::RuntimeProfiler::NowNs() - start;
+    if (new_entry)
+      cache->entries.push_back(std::move(new_entry));
     iree::hal::tenstorrent::ReadDeviceProfiler(device->mesh_device.get());
     return iree_ok_status();
   } catch (const std::exception &e) {

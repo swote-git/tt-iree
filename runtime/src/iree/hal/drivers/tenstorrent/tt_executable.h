@@ -76,6 +76,10 @@ typedef struct iree_hal_tt_kernel_params_t {
   // Empty for metadata-only entries and valid until executable destruction.
   iree_string_view_t aot_artifact_root;
 
+  // Owned iree::hal::tenstorrent::NativeProgramCache for entries with an AOT
+  // bundle (hardware builds); NULL otherwise. See tt_native_program_cache.h.
+  void *native_program_cache;
+
   // Debug info
   iree_string_view_t kernel_name;
 } iree_hal_tt_kernel_params_t;

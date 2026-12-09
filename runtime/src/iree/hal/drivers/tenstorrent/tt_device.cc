@@ -37,6 +37,7 @@
 #include "impl/program/program_impl.hpp"
 #include "iree/hal/drivers/tenstorrent/tt_device_profiler.h"
 #include "iree/hal/drivers/tenstorrent/tt_fill.h"
+#include "iree/hal/drivers/tenstorrent/tt_native_program_cache.h"
 #include "tt-metalium/bfloat16.hpp"
 #include "tt-metalium/device.hpp"
 #include "tt-metalium/distributed.hpp"

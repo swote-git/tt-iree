@@ -28,6 +28,7 @@
 
 #ifndef TT_IREE_ENABLE_MOCK
 #include "iree/hal/drivers/tenstorrent/tt_device_profiler.h"
+#include "iree/hal/drivers/tenstorrent/tt_native_program_cache.h"
 #include "impl/kernels/kernel.hpp"
 #include "impl/program/program_impl.hpp"
 #include "tt-metalium/experimental/offline_kernel_compile.hpp"
@@ -1708,6 +1709,9 @@ iree_hal_tt_executable_destroy(iree_hal_executable_t *base_executable) {
       delete static_cast<tt::tt_metal::Program *>(kp->program);
       kp->program = NULL;
     }
+    delete static_cast<iree::hal::tenstorrent::NativeProgramCache *>(
+        kp->native_program_cache);
+    kp->native_program_cache = NULL;
   }
 #endif
 
@@ -2147,6 +2151,11 @@ static iree_status_t iree_hal_tt_executable_create_ttex(
             reinterpret_cast<iree_hal_executable_t *>(executable));
         return status;
       }
+#ifndef TT_IREE_ENABLE_MOCK
+      // Filled on the first dispatch of this export (tt_native_dispatch.inc).
+      ep->kernel_params.native_program_cache =
+          new iree::hal::tenstorrent::NativeProgramCache();
+#endif
     }
     if (ep->dispatch_kind == TT_IREE_TTEX_DISPATCH_KIND_BF16_NATIVE) {
       auto native = ttex_ns(EntryPointDef_bf16_native(fb_ep));
