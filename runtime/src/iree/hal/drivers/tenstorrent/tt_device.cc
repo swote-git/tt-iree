@@ -303,7 +303,7 @@ static iree_status_t iree_hal_tt_resolve_transfer_buffer_ref(
 #ifndef TT_IREE_ENABLE_MOCK
 static iree_status_t iree_hal_tt_execute_device_fill(
     iree_hal_tt_device_t *device, const iree_hal_buffer_ref_t &target,
-    const uint8_t *pattern, iree_host_size_t pattern_length) {
+    const uint8_t *pattern, iree_host_size_t pattern_length, bool blocking) {
   if (pattern_length != 1 && pattern_length != 2 && pattern_length != 4)
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "invalid fill pattern length");
@@ -342,14 +342,17 @@ static iree_status_t iree_hal_tt_execute_device_fill(
   return device->fill_program->Execute(
       device->mesh_device.get(), device->mesh_cq,
       static_cast<uint32_t>(address), static_cast<uint32_t>(offset),
-      static_cast<uint32_t>(target.length), word);
+      static_cast<uint32_t>(target.length), word, blocking);
 }
 #endif
 
+// |blocking_fill| false enqueues a device fill without waiting for it; the
+// caller then owns waiting for the queue. Update and copy always finish here.
 static iree_status_t iree_hal_tt_execute_transfer_command_impl(
     iree_hal_tt_device_t *device, iree_hal_command_buffer_t *command_buffer,
     iree_hal_buffer_binding_table_t binding_table,
-    const iree_hal_tt_command_t &command, bool *out_handled,
+    const iree_hal_tt_command_t &command, bool blocking_fill,
+    bool *out_handled,
     iree::hal::tenstorrent::RuntimeTransferScope &transfer) {
   *out_handled = true;
   switch (command.type) {
@@ -361,8 +364,9 @@ static iree_status_t iree_hal_tt_execute_transfer_command_impl(
     transfer.Target(target_ref.buffer, target_ref.offset, target_ref.length);
 #ifndef TT_IREE_ENABLE_MOCK
     return iree_hal_tt_execute_device_fill(device, target_ref, cmd.pattern,
-                                           cmd.pattern_length);
+                                           cmd.pattern_length, blocking_fill);
 #else
+    (void)blocking_fill;
     return iree_hal_buffer_map_fill(target_ref.buffer, target_ref.offset,
                                     target_ref.length, cmd.pattern,
                                     cmd.pattern_length);
@@ -408,7 +412,8 @@ static iree_status_t iree_hal_tt_execute_transfer_command_impl(
 static iree_status_t iree_hal_tt_execute_transfer_command(
     iree_hal_tt_device_t *device, iree_hal_command_buffer_t *command_buffer,
     iree_hal_buffer_binding_table_t binding_table,
-    const iree_hal_tt_command_t &command, bool *out_handled) {
+    const iree_hal_tt_command_t &command, bool blocking_fill,
+    bool *out_handled) {
   const char *operation =
       command.type == IREE_HAL_TT_COMMAND_TYPE_FILL     ? "FILL"
       : command.type == IREE_HAL_TT_COMMAND_TYPE_UPDATE ? "UPDATE"
@@ -421,7 +426,8 @@ static iree_status_t iree_hal_tt_execute_transfer_command(
   iree::hal::tenstorrent::RuntimeTransferScope transfer(
       &device->runtime_profiler, operation);
   return transfer.Finish(iree_hal_tt_execute_transfer_command_impl(
-      device, command_buffer, binding_table, command, out_handled, transfer));
+      device, command_buffer, binding_table, command, blocking_fill,
+      out_handled, transfer));
 }
 
 #ifndef TT_IREE_ENABLE_MOCK
@@ -2004,10 +2010,10 @@ static iree_status_t iree_hal_tt_read_logical_f32_vector(
 }
 
 #ifndef TT_IREE_ENABLE_MOCK
-// Native descriptor programs of one submission that were enqueued without
-// waiting for completion. Programs on one command queue run in enqueue order,
-// so only host-side work that touches device memory (transfers, the other
-// dispatch paths) and the end of the submission wait for them.
+// Native descriptor and fill programs of one submission that were enqueued
+// without waiting for completion. Programs on one command queue run in
+// enqueue order, so only host-side work that touches device memory (update,
+// copy, the other dispatch paths) and the end of the submission wait for them.
 struct iree_hal_tt_inflight_t {
   bool pending = false;
   // Workloads that no program cache owns stay alive until the queue drains.
@@ -3415,7 +3421,8 @@ static iree_status_t iree_hal_tt_device_queue_fill(
   IREE_RETURN_IF_ERROR(transfer.Finish(iree_hal_tt_execute_device_fill(
       device,
       iree_hal_make_buffer_ref(target_buffer, resolved_offset, resolved_length),
-      static_cast<const uint8_t *>(pattern), pattern_length)));
+      static_cast<const uint8_t *>(pattern), pattern_length,
+      /*blocking=*/true)));
 #else
   IREE_RETURN_IF_ERROR(transfer.Finish(
       iree_hal_buffer_map_fill(target_buffer, resolved_offset, resolved_length,
@@ -3870,9 +3877,9 @@ static iree_status_t iree_hal_tt_device_queue_execute(
     return iree_ok_status();
   }
 
-  // Native descriptor dispatches run without waiting; everything else waits
-  // for them first. A barrier needs no wait: one command queue runs programs
-  // in order.
+  // Native descriptor dispatches and device fills run without waiting;
+  // everything else waits for them first. A barrier needs no wait: one
+  // command queue runs programs in order.
   iree_hal_tt_inflight_t inflight;
   iree_hal_tt_inflight_t *native_inflight =
       iree_hal_tt_nonblocking_dispatch_enabled(device) ? &inflight : nullptr;
@@ -3888,15 +3895,23 @@ static iree_status_t iree_hal_tt_device_queue_execute(
     iree::hal::tenstorrent::RuntimeProfileCommandScope profile_command(
         &device->runtime_profiler, submission_id, i,
         commands[i].type == IREE_HAL_TT_COMMAND_TYPE_DISPATCH);
+    // A device fill is a program on the same command queue, so it can run
+    // without waiting too. Update and copy go through host paths.
+    const bool async_fill =
+        native_inflight && commands[i].type == IREE_HAL_TT_COMMAND_TYPE_FILL;
     if (commands[i].type != IREE_HAL_TT_COMMAND_TYPE_DISPATCH &&
-        commands[i].type != IREE_HAL_TT_COMMAND_TYPE_BARRIER) {
+        commands[i].type != IREE_HAL_TT_COMMAND_TYPE_BARRIER && !async_fill) {
       IREE_RETURN_IF_ERROR(iree_hal_tt_drain_inflight(device, &inflight));
     }
     bool transfer_handled = false;
     IREE_RETURN_IF_ERROR(iree_hal_tt_execute_transfer_command(
-        device, command_buffer, binding_table, commands[i], &transfer_handled));
-    if (transfer_handled)
+        device, command_buffer, binding_table, commands[i],
+        /*blocking_fill=*/!async_fill, &transfer_handled));
+    if (transfer_handled) {
+      if (async_fill)
+        inflight.pending = true;
       continue;
+    }
 
     if (commands[i].type == IREE_HAL_TT_COMMAND_TYPE_DISPATCH) {
       auto &cmd = commands[i].dispatch;
@@ -4165,7 +4180,8 @@ static iree_status_t iree_hal_tt_device_queue_execute(
         commands[i].type == IREE_HAL_TT_COMMAND_TYPE_DISPATCH);
     bool transfer_handled = false;
     IREE_RETURN_IF_ERROR(iree_hal_tt_execute_transfer_command(
-        device, command_buffer, binding_table, commands[i], &transfer_handled));
+        device, command_buffer, binding_table, commands[i],
+        /*blocking_fill=*/true, &transfer_handled));
     if (transfer_handled)
       continue;
 

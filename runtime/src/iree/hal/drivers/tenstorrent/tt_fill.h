@@ -23,7 +23,7 @@ public:
   iree_status_t Execute(tt::tt_metal::distributed::MeshDevice *device,
                         tt::tt_metal::distributed::MeshCommandQueue *queue,
                         uint32_t address, uint32_t offset, uint32_t length,
-                        uint32_t pattern);
+                        uint32_t pattern, bool blocking = true);
 
 private:
   struct Impl;

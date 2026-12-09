@@ -79,7 +79,8 @@ DeviceFill::~DeviceFill() = default;
 iree_status_t DeviceFill::Execute(distributed::MeshDevice *device,
                                   distributed::MeshCommandQueue *queue,
                                   uint32_t address, uint32_t offset,
-                                  uint32_t length, uint32_t pattern) {
+                                  uint32_t length, uint32_t pattern,
+                                  bool blocking) {
   if (!length)
     return iree_ok_status();
   try {
@@ -133,9 +134,12 @@ iree_status_t DeviceFill::Execute(distributed::MeshDevice *device,
     }
     {
       RuntimeTransferStage enqueue(RuntimeTransferStageKind::DeviceEnqueueWait);
-      distributed::EnqueueMeshWorkload(*queue, impl_->workload, true);
+      // The runtime args are copied at enqueue, so the next fill may rewrite
+      // them while this one is still queued.
+      distributed::EnqueueMeshWorkload(*queue, impl_->workload, blocking);
     }
-    ReadDeviceProfiler(device);
+    if (blocking)
+      ReadDeviceProfiler(device);
     if (auto *record = RuntimeTransferScope::CurrentRecord())
       record->device_fill_bytes += length;
     return iree_ok_status();
