@@ -1,0 +1,4 @@
+# tt-mlir commit tt-iree builds against: branch tt-iree-integration of the tt-mlir fork.
+# Written by tools/tt_mlir_integration.sh pin. Bump it only after lit and the
+# device checks pass on that commit.
+8cfbab5b30a9708bd3d03977aa4efb1236747b18
