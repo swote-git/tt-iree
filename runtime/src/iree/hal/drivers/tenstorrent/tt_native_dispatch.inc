@@ -1,11 +1,16 @@
 // Copyright 2026 The tt-iree Authors
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 // Included by tt_device.cc after its binding/AOT helpers. Hardware only.
+//
+// With |inflight| the program is enqueued without waiting and |inflight|
+// keeps it alive until iree_hal_tt_drain_inflight; without it the enqueue
+// blocks until the program completes.
 static iree_status_t iree_hal_tt_execute_native_descriptor(
     iree_hal_tt_device_t *device, const iree_hal_tt_kernel_params_t *params,
     const iree_hal_tt_dispatch_command_t &cmd,
     iree_hal_buffer_binding_table_t bindings,
-    iree::hal::tenstorrent::RuntimeProfileStages *stages) {
+    iree::hal::tenstorrent::RuntimeProfileStages *stages,
+    iree_hal_tt_inflight_t *inflight) {
   tt_iree_ttex_entry_point_desc_t ep = {};
   ep.dispatch_kind = params->dispatch_kind;
   ep.matmul_like = params->matmul_like;
@@ -133,11 +138,15 @@ static iree_status_t iree_hal_tt_execute_native_descriptor(
         stages->program_setup_ns +=
             iree::hal::tenstorrent::RuntimeProfiler::NowNs() - start;
       start = stages ? iree::hal::tenstorrent::RuntimeProfiler::NowNs() : 0;
-      tt::tt_metal::distributed::EnqueueMeshWorkload(*device->mesh_cq,
-                                                     entry->workload, true);
+      tt::tt_metal::distributed::EnqueueMeshWorkload(
+          *device->mesh_cq, entry->workload, /*blocking=*/!inflight);
       if (stages)
         stages->enqueue_wait_ns +=
             iree::hal::tenstorrent::RuntimeProfiler::NowNs() - start;
+      if (inflight) {
+        inflight->pending = true;
+        return iree_ok_status();
+      }
       iree::hal::tenstorrent::ReadDeviceProfiler(device->mesh_device.get());
       return iree_ok_status();
     }
@@ -320,12 +329,18 @@ static iree_status_t iree_hal_tt_execute_native_descriptor(
           iree::hal::tenstorrent::RuntimeProfiler::NowNs() - start;
     start = stages ? iree::hal::tenstorrent::RuntimeProfiler::NowNs() : 0;
     tt::tt_metal::distributed::EnqueueMeshWorkload(*device->mesh_cq, *workload,
-                                                   true);
+                                                   /*blocking=*/!inflight);
     if (stages)
       stages->enqueue_wait_ns +=
           iree::hal::tenstorrent::RuntimeProfiler::NowNs() - start;
     if (new_entry)
       cache->entries.push_back(std::move(new_entry));
+    if (inflight) {
+      inflight->pending = true;
+      if (workload == &local_workload)
+        inflight->workloads.push_back(std::move(local_workload));
+      return iree_ok_status();
+    }
     iree::hal::tenstorrent::ReadDeviceProfiler(device->mesh_device.get());
     return iree_ok_status();
   } catch (const std::exception &e) {

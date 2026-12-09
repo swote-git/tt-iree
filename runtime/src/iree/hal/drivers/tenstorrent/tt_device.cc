@@ -2004,6 +2004,59 @@ static iree_status_t iree_hal_tt_read_logical_f32_vector(
 }
 
 #ifndef TT_IREE_ENABLE_MOCK
+// Native descriptor programs of one submission that were enqueued without
+// waiting for completion. Programs on one command queue run in enqueue order,
+// so only host-side work that touches device memory (transfers, the other
+// dispatch paths) and the end of the submission wait for them.
+struct iree_hal_tt_inflight_t {
+  bool pending = false;
+  // Workloads that no program cache owns stay alive until the queue drains.
+  std::vector<tt::tt_metal::distributed::MeshWorkload> workloads;
+};
+
+// Non-blocking native dispatch is on unless TT_IREE_NONBLOCKING_DISPATCH=0.
+// The device profiler reads results after each program and the checkpoint
+// writer reads each output, so both keep every dispatch blocking. So does
+// TT_IREE_LOG_DISPATCH, whose "complete" lines locate a hanging dispatch.
+static bool iree_hal_tt_nonblocking_dispatch_enabled(
+    iree_hal_tt_device_t *device) {
+  static const bool enabled = [] {
+    const char *value = std::getenv("TT_IREE_NONBLOCKING_DISPATCH");
+    const char *log = std::getenv("TT_IREE_LOG_DISPATCH");
+    const bool logging = log && log[0] != '\0' && log[0] != '0';
+    return (!value || std::strcmp(value, "0") != 0) && !logging;
+  }();
+  return enabled && !iree::hal::tenstorrent::DeviceProfilerEnabled() &&
+         !device->runtime_checkpoint_writer.enabled();
+}
+
+// Waits for every program in |inflight|. The host profiler records the wait
+// as a QUEUE_DRAIN event.
+static iree_status_t iree_hal_tt_drain_inflight(
+    iree_hal_tt_device_t *device, iree_hal_tt_inflight_t *inflight) {
+  if (!inflight->pending)
+    return iree_ok_status();
+  const bool should_profile = device->runtime_profiler.enabled();
+  const uint64_t start_ns =
+      should_profile ? iree::hal::tenstorrent::RuntimeProfiler::NowNs() : 0;
+  try {
+    tt::tt_metal::distributed::Finish(*device->mesh_cq);
+  } catch (const std::exception &e) {
+    return iree_make_status(IREE_STATUS_INTERNAL,
+                            "failed to drain native dispatches: %s", e.what());
+  }
+  inflight->pending = false;
+  inflight->workloads.clear();
+  if (!should_profile)
+    return iree_ok_status();
+  iree::hal::tenstorrent::RuntimePreparationRecord record;
+  record.event = "QUEUE_DRAIN";
+  record.host_start_ns = start_ns;
+  record.host_end_ns = iree::hal::tenstorrent::RuntimeProfiler::NowNs();
+  record.host_duration_ns = record.host_end_ns - record.host_start_ns;
+  return device->runtime_profiler.RecordPreparation(std::move(record));
+}
+
 #include "tt_native_dispatch.inc"
 
 static iree_status_t iree_hal_tt_execute_device_native_f32_matmul_like_dispatch(
@@ -3817,10 +3870,28 @@ static iree_status_t iree_hal_tt_device_queue_execute(
     return iree_ok_status();
   }
 
+  // Native descriptor dispatches run without waiting; everything else waits
+  // for them first. A barrier needs no wait: one command queue runs programs
+  // in order.
+  iree_hal_tt_inflight_t inflight;
+  iree_hal_tt_inflight_t *native_inflight =
+      iree_hal_tt_nonblocking_dispatch_enabled(device) ? &inflight : nullptr;
+  struct InflightDrainOnExit {
+    iree_hal_tt_device_t *device;
+    iree_hal_tt_inflight_t *inflight;
+    ~InflightDrainOnExit() {
+      iree_status_ignore(iree_hal_tt_drain_inflight(device, inflight));
+    }
+  } drain_on_exit{device, &inflight};
+
   for (iree_host_size_t i = 0; i < command_count; ++i) {
     iree::hal::tenstorrent::RuntimeProfileCommandScope profile_command(
         &device->runtime_profiler, submission_id, i,
         commands[i].type == IREE_HAL_TT_COMMAND_TYPE_DISPATCH);
+    if (commands[i].type != IREE_HAL_TT_COMMAND_TYPE_DISPATCH &&
+        commands[i].type != IREE_HAL_TT_COMMAND_TYPE_BARRIER) {
+      IREE_RETURN_IF_ERROR(iree_hal_tt_drain_inflight(device, &inflight));
+    }
     bool transfer_handled = false;
     IREE_RETURN_IF_ERROR(iree_hal_tt_execute_transfer_command(
         device, command_buffer, binding_table, commands[i], &transfer_handled));
@@ -3837,6 +3908,10 @@ static iree_status_t iree_hal_tt_device_queue_execute(
         return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
                                 "executable export ordinal %d has no params",
                                 cmd.export_ordinal);
+      }
+      const bool native = iree_hal_tt_is_native_v13(params);
+      if (!native) {
+        IREE_RETURN_IF_ERROR(iree_hal_tt_drain_inflight(device, &inflight));
       }
 
       const iree_hal_tt_execution_domain_t execution_domain =
@@ -3895,10 +3970,10 @@ static iree_status_t iree_hal_tt_device_queue_execute(
         return status;
       };
 
-      if (iree_hal_tt_is_native_v13(params)) {
+      if (native) {
         IREE_RETURN_IF_ERROR(iree_hal_tt_execute_native_descriptor(
             device, params, cmd, binding_table,
-            should_profile ? &profile_stages : nullptr));
+            should_profile ? &profile_stages : nullptr, native_inflight));
         IREE_RETURN_IF_ERROR(complete_dispatch());
         continue;
       }
@@ -4075,6 +4150,7 @@ static iree_status_t iree_hal_tt_device_queue_execute(
     }
   }
 
+  IREE_RETURN_IF_ERROR(iree_hal_tt_drain_inflight(device, &inflight));
   for (iree_host_size_t i = 0; i < signal_semaphores.count; ++i) {
     IREE_RETURN_IF_ERROR(iree_hal_semaphore_signal(
         signal_semaphores.semaphores[i], signal_semaphores.payload_values[i]));
