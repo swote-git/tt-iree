@@ -7,3 +7,4 @@
 
 add_subdirectory(drivers/tenstorrent)
 add_subdirectory(e2e)
+add_subdirectory(d2m)

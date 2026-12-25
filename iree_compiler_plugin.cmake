@@ -24,6 +24,15 @@ if(NOT TARGET tt_executable_builder_util)
   )
 endif()
 
+# The vendored tt-mlir D2M compiler. Needs MLIR's tablegen functions, which
+# are available in IREE's compiler scope.
+if(TT_IREE_BUILD_D2M)
+  add_subdirectory(
+    "${TT_IREE_SOURCE_DIR}/third_party/tt-mlir-d2m"
+    "${CMAKE_CURRENT_BINARY_DIR}/tt_iree/tt-mlir-d2m"
+  )
+endif()
+
 add_subdirectory(
   "${TT_IREE_SOURCE_DIR}/compiler/plugins/target/tenstorrent"
   "${CMAKE_CURRENT_BINARY_DIR}/tt_iree/TenstorrentTarget"

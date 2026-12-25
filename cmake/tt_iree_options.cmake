@@ -6,3 +6,5 @@
 
 option(TT_IREE_ENABLE_MOCK "Enable mock mode (no hardware required)" OFF)
 option(TT_IREE_ENABLE_TTNN "Enable TT-Metal/TTNN hardware integration" ON)
+option(TT_IREE_BUILD_D2M
+  "Build the vendored tt-mlir D2M compiler (third_party/tt-mlir-d2m)" ON)

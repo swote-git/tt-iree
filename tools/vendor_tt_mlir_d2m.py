@@ -7,10 +7,11 @@ The files come from `git archive` of one tt-mlir commit, so the result does
 not depend on the state of the tt-mlir working tree. By default the commit is
 the one pinned in third_party/tt-mlir.version.
 
-The import replaces the files listed in PATHS and leaves the tt-iree files
-listed in LOCAL alone. Local changes to imported files are ordinary tt-iree
-commits on top of the import commit. After a re-import, reapply them, for
-example with `git diff <import-commit> <last-local-commit> | git apply -3`.
+The import replaces the paths listed in PATHS and leaves other files in the
+directory alone (the tt-iree build glue). Local changes inside PATHS, including
+files tt-iree added there, are ordinary commits on top of the import commit.
+After a re-import, reapply them, for example with
+`git diff <import-commit> <last-local-commit> | git apply -3`.
 
 Usage:
   tools/vendor_tt_mlir_d2m.py [--tt-mlir ~/dev/tt-mlir] [--commit SHA]
@@ -93,10 +94,6 @@ PATHS = [
     "test/ttmlir/Translate/TTKernel",
     "test/ttmlir/Silicon/TTMetal",
 ]
-
-# tt-iree files inside DEST that the import must keep.
-LOCAL = ["README.md", "CMakeLists.txt", "cmake/tt_mlir_d2m.cmake", "test/lit.cfg.py",
-         "test/lit.site.cfg.py.in", "test/CMakeLists.txt", "tools"]
 
 
 def default_commit():
