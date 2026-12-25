@@ -9,6 +9,7 @@
 #   native_bf16/         BF16 device-native kernels (batch, spatial, Tensix)
 #   resnet50/            ResNet50 operator fixtures, pipelines, and model tools
 #   mnist/               MNIST MLP fixtures and session gates
+#   d2m/                 Dispatches compiled by the vendored D2M compiler
 #-------------------------------------------------------------------------------
 
 if(NOT TARGET iree-compile)
@@ -48,3 +49,4 @@ add_subdirectory(native_f32)
 add_subdirectory(native_bf16)
 add_subdirectory(resnet50)
 add_subdirectory(mnist)
+add_subdirectory(d2m)

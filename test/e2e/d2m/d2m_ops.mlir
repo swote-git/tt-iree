@@ -1,0 +1,113 @@
+// Small transformer-style ops for the D2M path (--iree-tenstorrent-d2m=all).
+// d2m_ops_test.py computes the references.
+
+#id3 = affine_map<(d0, d1, d2) -> (d0, d1, d2)>
+
+// silu(a) * b. IREE flattens the dispatch to rank 1; %x feeds the in-place
+// sigmoid chain and the multiply after it.
+func.func @silu_gate(%a: tensor<4x32x64xbf16>, %b: tensor<4x32x64xbf16>) -> tensor<4x32x64xbf16> {
+  %one = arith.constant 1.000000e+00 : bf16
+  %e = tensor.empty() : tensor<4x32x64xbf16>
+  %0 = linalg.generic {indexing_maps = [#id3, #id3, #id3], iterator_types = ["parallel", "parallel", "parallel"]}
+      ins(%a, %b : tensor<4x32x64xbf16>, tensor<4x32x64xbf16>) outs(%e : tensor<4x32x64xbf16>) {
+  ^bb0(%x: bf16, %y: bf16, %o: bf16):
+    %n = arith.negf %x : bf16
+    %ex = math.exp %n : bf16
+    %d = arith.addf %ex, %one : bf16
+    %s = arith.divf %one, %d : bf16
+    %m = arith.mulf %s, %x : bf16
+    %r = arith.mulf %m, %y : bf16
+    linalg.yield %r : bf16
+  } -> tensor<4x32x64xbf16>
+  return %0 : tensor<4x32x64xbf16>
+}
+
+// erf GELU, as torch exports nn.GELU().
+func.func @gelu(%a: tensor<2x32x64xbf16>) -> tensor<2x32x64xbf16> {
+  %two = arith.constant 2.000000e+00 : bf16
+  %one = arith.constant 1.000000e+00 : bf16
+  %half = arith.constant 5.000000e-01 : bf16
+  %e = tensor.empty() : tensor<2x32x64xbf16>
+  %0 = linalg.generic {indexing_maps = [#id3, #id3], iterator_types = ["parallel", "parallel", "parallel"]}
+      ins(%a : tensor<2x32x64xbf16>) outs(%e : tensor<2x32x64xbf16>) {
+  ^bb0(%x: bf16, %o: bf16):
+    %s2 = math.sqrt %two : bf16
+    %d = arith.divf %x, %s2 : bf16
+    %f = math.erf %d : bf16
+    %p = arith.addf %f, %one : bf16
+    %h = arith.mulf %p, %half : bf16
+    %r = arith.mulf %x, %h : bf16
+    linalg.yield %r : bf16
+  } -> tensor<2x32x64xbf16>
+  return %0 : tensor<2x32x64xbf16>
+}
+
+// q @ k^T with q and k sliced out of one packed tensor: the dispatch loads
+// slices of a binding.
+func.func @packed_qk(%qkv: tensor<3x2x64x32xbf16>) -> tensor<2x64x64xbf16> {
+  %q = tensor.extract_slice %qkv[0, 0, 0, 0] [1, 2, 64, 32] [1, 1, 1, 1] : tensor<3x2x64x32xbf16> to tensor<2x64x32xbf16>
+  %k = tensor.extract_slice %qkv[1, 0, 0, 0] [1, 2, 64, 32] [1, 1, 1, 1] : tensor<3x2x64x32xbf16> to tensor<2x64x32xbf16>
+  %zero = arith.constant 0.000000e+00 : f32
+  %e = tensor.empty() : tensor<2x64x64xf32>
+  %acc = linalg.fill ins(%zero : f32) outs(%e : tensor<2x64x64xf32>) -> tensor<2x64x64xf32>
+  %mm = linalg.batch_matmul
+      indexing_maps = [affine_map<(b, m, n, k) -> (b, m, k)>, affine_map<(b, m, n, k) -> (b, n, k)>, affine_map<(b, m, n, k) -> (b, m, n)>]
+      ins(%q, %k : tensor<2x64x32xbf16>, tensor<2x64x32xbf16>) outs(%acc : tensor<2x64x64xf32>) -> tensor<2x64x64xf32>
+  %eb = tensor.empty() : tensor<2x64x64xbf16>
+  %r = linalg.generic {indexing_maps = [#id3, #id3], iterator_types = ["parallel", "parallel", "parallel"]}
+      ins(%mm : tensor<2x64x64xf32>) outs(%eb : tensor<2x64x64xbf16>) {
+  ^bb0(%x: f32, %o: bf16):
+    %t = arith.truncf %x : f32 to bf16
+    linalg.yield %t : bf16
+  } -> tensor<2x64x64xbf16>
+  return %r : tensor<2x64x64xbf16>
+}
+
+// center(center(a @ w1) @ w2), like the projection + layernorm blocks of an
+// encoder layer: both centerings run one executable on matmul results packed
+// into one transient buffer, so IREE passes their binding offsets as push
+// constants.
+func.func @matmul_center_twice(%a: tensor<64x128xbf16>, %w1: tensor<128x128xbf16>, %w2: tensor<128x128xbf16>) -> tensor<64x128xbf16> {
+  %0 = call @matmul(%a, %w1) : (tensor<64x128xbf16>, tensor<128x128xbf16>) -> tensor<64x128xbf16>
+  %1 = call @center(%0) : (tensor<64x128xbf16>) -> tensor<64x128xbf16>
+  %2 = call @matmul(%1, %w2) : (tensor<64x128xbf16>, tensor<128x128xbf16>) -> tensor<64x128xbf16>
+  %3 = call @center(%2) : (tensor<64x128xbf16>) -> tensor<64x128xbf16>
+  return %3 : tensor<64x128xbf16>
+}
+
+func.func private @matmul(%a: tensor<64x128xbf16>, %w: tensor<128x128xbf16>) -> tensor<64x128xbf16> {
+  %zero = arith.constant 0.000000e+00 : f32
+  %e = tensor.empty() : tensor<64x128xf32>
+  %acc = linalg.fill ins(%zero : f32) outs(%e : tensor<64x128xf32>) -> tensor<64x128xf32>
+  %mm = linalg.matmul ins(%a, %w : tensor<64x128xbf16>, tensor<128x128xbf16>) outs(%acc : tensor<64x128xf32>) -> tensor<64x128xf32>
+  %eb = tensor.empty() : tensor<64x128xbf16>
+  %r = linalg.generic {indexing_maps = [affine_map<(d0, d1) -> (d0, d1)>, affine_map<(d0, d1) -> (d0, d1)>], iterator_types = ["parallel", "parallel"]}
+      ins(%mm : tensor<64x128xf32>) outs(%eb : tensor<64x128xbf16>) {
+  ^bb0(%x: f32, %o: bf16):
+    %t = arith.truncf %x : f32 to bf16
+    linalg.yield %t : bf16
+  } -> tensor<64x128xbf16>
+  return %r : tensor<64x128xbf16>
+}
+
+func.func private @center(%a: tensor<64x128xbf16>) -> tensor<64x128xbf16> {
+  %zero = arith.constant 0.000000e+00 : bf16
+  %n = arith.constant 1.280000e+02 : bf16
+  %e = tensor.empty() : tensor<64xbf16>
+  %fill = linalg.fill ins(%zero : bf16) outs(%e : tensor<64xbf16>) -> tensor<64xbf16>
+  %sum = linalg.generic {indexing_maps = [affine_map<(d0, d1) -> (d0, d1)>, affine_map<(d0, d1) -> (d0)>], iterator_types = ["parallel", "reduction"]}
+      ins(%a : tensor<64x128xbf16>) outs(%fill : tensor<64xbf16>) {
+  ^bb0(%x: bf16, %acc: bf16):
+    %s = arith.addf %x, %acc : bf16
+    linalg.yield %s : bf16
+  } -> tensor<64xbf16>
+  %eo = tensor.empty() : tensor<64x128xbf16>
+  %r = linalg.generic {indexing_maps = [affine_map<(d0, d1) -> (d0, d1)>, affine_map<(d0, d1) -> (d0)>, affine_map<(d0, d1) -> (d0, d1)>], iterator_types = ["parallel", "parallel"]}
+      ins(%a, %sum : tensor<64x128xbf16>, tensor<64xbf16>) outs(%eo : tensor<64x128xbf16>) {
+  ^bb0(%x: bf16, %s: bf16, %o: bf16):
+    %m = arith.divf %s, %n : bf16
+    %c = arith.subf %x, %m : bf16
+    linalg.yield %c : bf16
+  } -> tensor<64x128xbf16>
+  return %r : tensor<64x128xbf16>
+}
