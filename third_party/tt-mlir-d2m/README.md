@@ -80,6 +80,21 @@ The git history of this directory is the authoritative list.
 - `gelu_tile_init<false>` / `gelu_tile<false>`: the tt-metal default `fast_and_approx = true` is a coarse approximation, and the op
   stands for erf GELU.
 
+## Known issues, worked around in tt-iree
+
+tt-iree's D2M adapter (`compiler/plugins/target/tenstorrent/TenstorrentD2M.cpp`) rewrites dispatches around these issues before
+`ttir-to-ttmetal-pipeline`. This directory is unchanged for them.
+
+- **Grid selection, transposed-B contraction.**
+  - For a matmul with B indexed `(..., n, k)` and N wider than the grid has rows (more than 10 tiles on a P100A), grid
+    selection asserts in `reblockShapedType`: `(oldGridShape[idx] * oldShardShape[idx]) % gridDim == 0`.
+  - The cause: GridAnalysis caps the cross-axis loop dim N to min(grid rows, cols) when it pads the matmul result. A consumer
+    of the result pads N for the full column count, and the result cannot be reblocked to that grid.
+  - The adapter gives such matmuls an explicitly transposed B.
+- **LinalgToD2M body ops.**
+  - `arith.select` is not converted. The adapter turns select-of-cmpf (torch's relu and clamp) into `maximumf` / `minimumf`.
+  - `math.fpowi` / `math.powf` are not converted. The adapter turns small constant integer exponents into multiplies.
+
 ## Verification (2026-12-25)
 
 - Lit: 531 tests, 511 pass, 20 unsupported (tt-mlir's own `UNSUPPORTED`).
