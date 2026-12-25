@@ -74,6 +74,9 @@ typedef struct iree_hal_tt_kernel_params_t {
   // v23 D2M program list (flatcc D2MProgramListDef table in the
   // executable-owned TTEX buffer); NULL for other entries.
   const void *d2m_program_list;
+  // Owned iree::hal::tenstorrent::D2MProgramCache for D2M entries (hardware
+  // builds); NULL otherwise. See tt_d2m_program_cache.h.
+  void *d2m_program_cache;
   uint8_t aot_target_arch;
 
   // Executable-owned directory containing the materialized AOT artifacts.

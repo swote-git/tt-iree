@@ -16,10 +16,12 @@
 // - The function's inputs and results are host staging buffers, filled from
 //   and copied back to the HAL bindings.
 // The dispatch runs to completion: it finishes the command queue before
-// returning and then releases everything it created.
+// returning. Its device buffers and programs stay in the export's
+// D2MProgramListState for later dispatches (tt_d2m_program_cache.h).
 //
 // TT_IREE_D2M_LOG=1 prints every device buffer a dispatch creates (actual and
-// compiler address, size, per-bank footprint).
+// compiler address, size, per-bank footprint). TT_IREE_D2M_TIMING=1 prints the
+// host time of each dispatch by phase.
 
 namespace {
 namespace tt_d2m {
@@ -409,26 +411,34 @@ iree_status_t BuildProgram(
 } // namespace tt_d2m
 } // namespace
 
-// Runs one D2M dispatch. The caller has drained earlier work, so HAL buffers
-// hold their final contents.
-static iree_status_t iree_hal_tt_execute_d2m_program_list(
-    iree_hal_tt_device_t *device, const iree_hal_tt_kernel_params_t *params,
+// Runs one D2M dispatch on `state`. The caller has drained earlier work, so
+// HAL buffers hold their final contents. Buffers and workloads already in
+// `state` are reused; missing ones are created.
+static iree_status_t iree_hal_tt_run_d2m_program_list(
+    iree_hal_tt_device_t *device, tt_d2m_ns(D2MProgramListDef_table_t) list,
     const iree_hal_tt_dispatch_command_t &cmd,
-    iree_hal_buffer_binding_table_t binding_table) {
+    iree_hal_buffer_binding_table_t binding_table,
+    iree::hal::tenstorrent::D2MProgramListState *state) {
   using namespace tt_d2m;
-  auto list = static_cast<tt_d2m_ns(D2MProgramListDef_table_t)>(
-      params->d2m_program_list);
-  if (!list)
-    return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
-                            "D2M dispatch without a program list");
+  using Clock = std::chrono::steady_clock;
   auto buffer_defs = tt_d2m_ns(D2MProgramListDef_buffers(list));
+  auto programs = tt_d2m_ns(D2MProgramListDef_programs(list));
+  auto commands = tt_d2m_ns(D2MProgramListDef_commands(list));
   const size_t buffer_count = tt_d2m_ns(D2MBufferDef_vec_len(buffer_defs));
-  std::vector<std::vector<uint8_t>> host(buffer_count);
-  std::vector<std::shared_ptr<distributed::MeshBuffer>> dev(buffer_count);
-  std::vector<std::shared_ptr<metal::Buffer>> owners;
-  std::vector<distributed::MeshWorkload> workloads;
+  const size_t command_count = tt_d2m_ns(D2MCommand_vec_len(commands));
+  if (!state->ready) {
+    state->host.resize(buffer_count);
+    state->device.resize(buffer_count);
+    state->workloads.resize(command_count);
+  }
+  auto &host = state->host;
+  auto &dev = state->device;
   distributed::MeshDevice *mesh = device->mesh_device.get();
   distributed::MeshCommandQueue *cq = device->mesh_cq;
+  const bool log = DebugEnv("TT_IREE_D2M_LOG");
+  const bool timing = DebugEnv("TT_IREE_D2M_TIMING");
+  const Clock::time_point t_start = Clock::now();
+  Clock::duration build_time{};
 
   auto resolve = [&](const tt_d2m_ns(D2MBindingRef_t) *binding,
                      iree_hal_buffer_ref_t *out_ref) -> iree_status_t {
@@ -483,21 +493,23 @@ static iree_status_t iree_hal_tt_execute_d2m_program_list(
                                                   host[index].data(),
                                                   ref.length));
   }
+  const Clock::time_point t_staged_in = Clock::now();
 
-  const bool log = DebugEnv("TT_IREE_D2M_LOG");
   try {
-    auto programs = tt_d2m_ns(D2MProgramListDef_programs(list));
-    auto commands = tt_d2m_ns(D2MProgramListDef_commands(list));
-    for (size_t c = 0; c < tt_d2m_ns(D2MCommand_vec_len(commands)); ++c) {
+    for (size_t c = 0; c < command_count; ++c) {
       const auto *command = tt_d2m_ns(D2MCommand_vec_at(commands, c));
       const uint32_t src = command->src, dst = command->dst;
       switch (command->type) {
       case tt_d2m_ns(D2MCommandType_HOST_ALLOC): {
+        // Zeroed on every dispatch: padding must read as zero even if an
+        // earlier dispatch read device data over it.
         auto def = tt_d2m_ns(D2MBufferDef_vec_at(buffer_defs, dst));
         host[dst].assign(HostBytes(def), 0);
         break;
       }
       case tt_d2m_ns(D2MCommandType_CREATE_BUFFER): {
+        if (dev[dst])
+          break;
         auto def = tt_d2m_ns(D2MBufferDef_vec_at(buffer_defs, dst));
         DeviceBuffer buffer = CreateDeviceBuffer(mesh, def);
         if (log) {
@@ -517,12 +529,13 @@ static iree_status_t iree_hal_tt_execute_d2m_program_list(
               (unsigned long long)tt_d2m_ns(D2MBufferDef_address(def)));
         }
         if (buffer.owner)
-          owners.push_back(std::move(buffer.owner));
+          state->owners.push_back(std::move(buffer.owner));
         dev[dst] = std::move(buffer.mesh);
         break;
       }
       case tt_d2m_ns(D2MCommandType_DEALLOCATE_BUFFER):
-        // Kept alive until the queue finishes: a later allocation must not
+        // Kept for later dispatches (or, without the cache, until the state
+        // is dropped after the queue finished): a later allocation must not
         // reuse memory an enqueued program still reads.
         break;
       case tt_d2m_ns(D2MCommandType_WRITE_BUFFER): {
@@ -554,15 +567,19 @@ static iree_status_t iree_hal_tt_execute_d2m_program_list(
         break;
       }
       case tt_d2m_ns(D2MCommandType_ENQUEUE_PROGRAM): {
-        metal::Program program;
-        IREE_RETURN_IF_ERROR(BuildProgram(
-            tt_d2m_ns(D2MProgramDef_vec_at(programs, command->program)),
-            buffer_defs, dev, &program));
-        workloads.emplace_back();
-        workloads.back().add_program(
-            distributed::MeshCoordinateRange(mesh->shape()), std::move(program));
-        distributed::EnqueueMeshWorkload(*cq, workloads.back(),
-                                         /*blocking=*/false);
+        auto &workload = state->workloads[c];
+        if (!workload) {
+          const Clock::time_point t_build = Clock::now();
+          metal::Program program;
+          IREE_RETURN_IF_ERROR(BuildProgram(
+              tt_d2m_ns(D2MProgramDef_vec_at(programs, command->program)),
+              buffer_defs, dev, &program));
+          workload = std::make_unique<distributed::MeshWorkload>();
+          workload->add_program(distributed::MeshCoordinateRange(mesh->shape()),
+                                std::move(program));
+          build_time += Clock::now() - t_build;
+        }
+        distributed::EnqueueMeshWorkload(*cq, *workload, /*blocking=*/false);
         break;
       }
       case tt_d2m_ns(D2MCommandType_FINISH):
@@ -578,6 +595,7 @@ static iree_status_t iree_hal_tt_execute_d2m_program_list(
     return iree_make_status(IREE_STATUS_INTERNAL, "D2M dispatch failed: %s",
                             e.what());
   }
+  const Clock::time_point t_executed = Clock::now();
 
   // Results: dense host staging buffers -> HAL bindings.
   auto outputs = tt_d2m_ns(D2MProgramListDef_outputs(list));
@@ -596,7 +614,64 @@ static iree_status_t iree_hal_tt_execute_d2m_program_list(
                                                    host[index].data(),
                                                    ref.length));
   }
+  if (timing) {
+    auto us = [](Clock::duration d) {
+      return std::chrono::duration_cast<std::chrono::microseconds>(d).count();
+    };
+    const Clock::time_point t_end = Clock::now();
+    std::fprintf(stderr,
+                 "tt-iree d2m: timing cached=%d stage_in_us=%lld "
+                 "build_us=%lld execute_us=%lld stage_out_us=%lld "
+                 "total_us=%lld\n",
+                 state->ready ? 1 : 0, (long long)us(t_staged_in - t_start),
+                 (long long)us(build_time),
+                 (long long)us(t_executed - t_staged_in - build_time),
+                 (long long)us(t_end - t_executed),
+                 (long long)us(t_end - t_start));
+  }
+  state->ready = true;
   return iree_ok_status();
+}
+
+// Runs one D2M dispatch through the export's cached state (or a temporary one
+// when the cache is disabled). A failed dispatch drops the cached state.
+static iree_status_t iree_hal_tt_execute_d2m_program_list(
+    iree_hal_tt_device_t *device, const iree_hal_tt_kernel_params_t *params,
+    const iree_hal_tt_dispatch_command_t &cmd,
+    iree_hal_buffer_binding_table_t binding_table) {
+  auto list = static_cast<tt_d2m_ns(D2MProgramListDef_table_t)>(
+      params->d2m_program_list);
+  if (!list)
+    return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                            "D2M dispatch without a program list");
+  using iree::hal::tenstorrent::D2MProgramCache;
+  using iree::hal::tenstorrent::D2MProgramListState;
+  std::shared_ptr<D2MProgramListState> state;
+  auto *cache = static_cast<D2MProgramCache *>(params->d2m_program_cache);
+  if (cache && iree::hal::tenstorrent::D2MProgramCacheEnabled()) {
+    state = cache->state;
+    if (!cache->registered) {
+      std::lock_guard<std::mutex> lock(device->d2m_states_mutex);
+      device->d2m_states.push_back(state);
+      cache->registered = true;
+    }
+  } else {
+    state = std::make_shared<D2MProgramListState>();
+  }
+  std::lock_guard<std::mutex> lock(state->mutex);
+  iree_status_t status =
+      iree_hal_tt_run_d2m_program_list(device, list, cmd, binding_table,
+                                       state.get());
+  if (!iree_status_is_ok(status)) {
+    // Programs may still be queued after an error; let them finish before
+    // their buffers go away.
+    try {
+      tt::tt_metal::distributed::Finish(*device->mesh_cq);
+    } catch (...) {
+    }
+    state->Reset();
+  }
+  return status;
 }
 
 #undef tt_d2m_ns

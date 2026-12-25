@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
@@ -37,6 +38,7 @@
 #include "impl/program/program_impl.hpp"
 #include "iree/hal/drivers/tenstorrent/tt_device_profiler.h"
 #include "iree/hal/drivers/tenstorrent/tt_fill.h"
+#include "iree/hal/drivers/tenstorrent/tt_d2m_program_cache.h"
 #include "iree/hal/drivers/tenstorrent/tt_native_program_cache.h"
 #include "tt-metalium/bfloat16.hpp"
 #include "tt-metalium/device.hpp"
@@ -91,6 +93,11 @@ struct iree_hal_tt_device_t {
   // core for consecutive host-assisted matmuls with the same partition.
   iree_hal_tt_matmul_scratch_pool_t matmul_scratch_pool;
   std::unique_ptr<iree::hal::tenstorrent::DeviceFill> fill_program;
+  // Cached D2M export states (owned by executables); released before the
+  // mesh device closes. See tt_d2m_program_cache.h.
+  std::mutex d2m_states_mutex;
+  std::vector<std::weak_ptr<iree::hal::tenstorrent::D2MProgramListState>>
+      d2m_states;
 #endif
 };
 
@@ -3162,6 +3169,16 @@ static void iree_hal_tt_device_destroy(iree_hal_device_t *base) {
       // owning MeshDevice is closed.
       device->matmul_scratch_pool = {};
       device->fill_program.reset();
+      {
+        std::lock_guard<std::mutex> lock(device->d2m_states_mutex);
+        for (auto &weak : device->d2m_states) {
+          if (auto state = weak.lock()) {
+            std::lock_guard<std::mutex> state_lock(state->mutex);
+            state->Reset();
+          }
+        }
+        device->d2m_states.clear();
+      }
       device->mesh_device->close();
       // shared_ptr will handle deletion
     } catch (...) {

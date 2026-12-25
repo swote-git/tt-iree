@@ -28,6 +28,7 @@
 
 #ifndef TT_IREE_ENABLE_MOCK
 #include "iree/hal/drivers/tenstorrent/tt_device_profiler.h"
+#include "iree/hal/drivers/tenstorrent/tt_d2m_program_cache.h"
 #include "iree/hal/drivers/tenstorrent/tt_native_program_cache.h"
 #include "impl/kernels/kernel.hpp"
 #include "impl/program/program_impl.hpp"
@@ -1802,6 +1803,9 @@ iree_hal_tt_executable_destroy(iree_hal_executable_t *base_executable) {
     delete static_cast<iree::hal::tenstorrent::NativeProgramCache *>(
         kp->native_program_cache);
     kp->native_program_cache = NULL;
+    delete static_cast<iree::hal::tenstorrent::D2MProgramCache *>(
+        kp->d2m_program_cache);
+    kp->d2m_program_cache = NULL;
   }
 #endif
 
@@ -2297,6 +2301,11 @@ static iree_status_t iree_hal_tt_executable_create_ttex(
                TT_IREE_TTEX_DISPATCH_KIND_D2M_PROGRAM_LIST) {
       // Points into owned_data, valid for the executable's lifetime.
       ep->kernel_params.d2m_program_list = ttex_ns(EntryPointDef_d2m(fb_ep));
+#ifndef TT_IREE_ENABLE_MOCK
+      // Filled on the first dispatch of this export (tt_d2m_dispatch.inc).
+      ep->kernel_params.d2m_program_cache =
+          new iree::hal::tenstorrent::D2MProgramCache();
+#endif
     }
 
     // Create TT-Metal program for this builtin
