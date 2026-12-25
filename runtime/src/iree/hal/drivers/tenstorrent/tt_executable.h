@@ -70,6 +70,10 @@ typedef struct iree_hal_tt_kernel_params_t {
   // Points into the executable-owned TTEX buffer when a v3 AOT bundle exists.
   // The concrete FlatBuffer table type remains private to the runtime.
   const void *aot_kernel_bundle;
+
+  // v23 D2M program list (flatcc D2MProgramListDef table in the
+  // executable-owned TTEX buffer); NULL for other entries.
+  const void *d2m_program_list;
   uint8_t aot_target_arch;
 
   // Executable-owned directory containing the materialized AOT artifacts.

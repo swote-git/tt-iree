@@ -170,6 +170,9 @@ static bool iree_hal_tt_is_native_v13(const iree_hal_tt_kernel_params_t *params)
 
 static iree_hal_tt_execution_domain_t iree_hal_tt_execution_domain_for_params(
     const iree_hal_tt_kernel_params_t *params) {
+  if (params &&
+      params->dispatch_kind == TT_IREE_TTEX_DISPATCH_KIND_D2M_PROGRAM_LIST)
+    return IREE_HAL_TT_EXECUTION_DOMAIN_DEVICE_NATIVE;
   if (iree_hal_tt_is_native_v13(params) ||
       iree_hal_tt_is_device_native_f32_matmul_like(params))
     return IREE_HAL_TT_EXECUTION_DOMAIN_DEVICE_NATIVE;
@@ -2064,6 +2067,7 @@ static iree_status_t iree_hal_tt_drain_inflight(
 }
 
 #include "tt_native_dispatch.inc"
+#include "tt_d2m_dispatch.inc"
 
 static iree_status_t iree_hal_tt_execute_device_native_f32_matmul_like_dispatch(
     iree_hal_tt_device_t *device, const iree_hal_tt_kernel_params_t *params,
@@ -3989,6 +3993,15 @@ static iree_status_t iree_hal_tt_device_queue_execute(
         IREE_RETURN_IF_ERROR(iree_hal_tt_execute_native_descriptor(
             device, params, cmd, binding_table,
             should_profile ? &profile_stages : nullptr, native_inflight));
+        IREE_RETURN_IF_ERROR(complete_dispatch());
+        continue;
+      }
+
+      if (params->dispatch_kind ==
+          TT_IREE_TTEX_DISPATCH_KIND_D2M_PROGRAM_LIST) {
+        // Earlier work was drained above (D2M is not a native-v13 kind).
+        IREE_RETURN_IF_ERROR(iree_hal_tt_execute_d2m_program_list(
+            device, params, cmd, binding_table));
         IREE_RETURN_IF_ERROR(complete_dispatch());
         continue;
       }

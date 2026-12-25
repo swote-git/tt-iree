@@ -26,6 +26,7 @@ set(TT_HAL_DRIVER_HDRS
   tt_driver.h
   tt_device.h
   tt_native_dispatch.inc
+  tt_d2m_dispatch.inc
   tt_native_partition.h
   tt_allocator.h
   tt_device_profiler.h
@@ -74,6 +75,8 @@ if(TT_IREE_ENABLE_TTNN)
     PRIVATE
       ${TT_METAL_LIBRARIES}
       "${TT_METAL_LIB_DIR}/libfmt.so"
+      # ttsl containers (tt::tt_metal::Shape) used by D2M program lists.
+      "${TT_METAL_LIB_DIR}/libtt_stl.so"
   )
 
   target_compile_definitions(iree_hal_tenstorrent

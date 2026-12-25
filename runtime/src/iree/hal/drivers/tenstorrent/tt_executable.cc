@@ -1252,6 +1252,79 @@ static std::string iree_hal_tt_require_aot_artifact_root(
 #endif
 #endif
 
+// Structural checks of a v23 D2M program list: every index names an existing
+// buffer, program or CB, and device buffers carry a buffer config.
+static iree_status_t iree_hal_tt_validate_d2m_program_list(
+    ttex_ns(D2MProgramListDef_table_t) d2m, iree_host_size_t entry) {
+  if (!d2m)
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "D2M entry %zu has no program list", entry);
+  auto buffers = ttex_ns(D2MProgramListDef_buffers(d2m));
+  const size_t buffer_count = ttex_ns(D2MBufferDef_vec_len(buffers));
+  auto programs = ttex_ns(D2MProgramListDef_programs(d2m));
+  const size_t program_count = ttex_ns(D2MProgramDef_vec_len(programs));
+  for (size_t i = 0; i < buffer_count; ++i) {
+    auto buffer = ttex_ns(D2MBufferDef_vec_at(buffers, i));
+    uint8_t kind = ttex_ns(D2MBufferDef_kind(buffer));
+    const bool has_sharded = ttex_ns(D2MBufferDef_sharded(buffer)) != nullptr;
+    const bool has_interleaved =
+        ttex_ns(D2MBufferDef_interleaved(buffer)) != nullptr;
+    if (kind != ttex_ns(D2MBufferKind_HOST) && has_sharded == has_interleaved)
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "D2M entry %zu buffer %zu needs exactly one of "
+                              "sharded/interleaved",
+                              entry, i);
+  }
+  auto check_indices = [&](flatbuffers_uint32_vec_t vec, size_t limit,
+                           const char *what) -> iree_status_t {
+    for (size_t i = 0; i < flatbuffers_uint32_vec_len(vec); ++i)
+      if (flatbuffers_uint32_vec_at(vec, i) >= limit)
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "D2M entry %zu %s index out of range", entry,
+                                what);
+    return iree_ok_status();
+  };
+  IREE_RETURN_IF_ERROR(check_indices(ttex_ns(D2MProgramListDef_inputs(d2m)),
+                                     buffer_count, "input"));
+  IREE_RETURN_IF_ERROR(check_indices(ttex_ns(D2MProgramListDef_outputs(d2m)),
+                                     buffer_count, "output"));
+  if (flatbuffers_uint32_vec_len(ttex_ns(D2MProgramListDef_inputs(d2m))) !=
+          ttex_ns(D2MBindingRef_vec_len(
+              ttex_ns(D2MProgramListDef_input_bindings(d2m)))) ||
+      flatbuffers_uint32_vec_len(ttex_ns(D2MProgramListDef_outputs(d2m))) !=
+          ttex_ns(D2MBindingRef_vec_len(
+              ttex_ns(D2MProgramListDef_output_bindings(d2m)))))
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "D2M entry %zu binding counts do not match", entry);
+  for (size_t i = 0; i < program_count; ++i) {
+    auto program = ttex_ns(D2MProgramDef_vec_at(programs, i));
+    IREE_RETURN_IF_ERROR(check_indices(ttex_ns(D2MProgramDef_args(program)),
+                                       buffer_count, "program arg"));
+    IREE_RETURN_IF_ERROR(check_indices(
+        ttex_ns(D2MProgramDef_cb_buffers(program)), buffer_count, "CB"));
+    if (flatbuffers_uint32_vec_len(ttex_ns(D2MProgramDef_cb_ports(program))) !=
+        flatbuffers_uint32_vec_len(ttex_ns(D2MProgramDef_cb_buffers(program))))
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "D2M entry %zu program %zu CB lists differ",
+                              entry, i);
+  }
+  auto commands = ttex_ns(D2MProgramListDef_commands(d2m));
+  for (size_t i = 0; i < ttex_ns(D2MCommand_vec_len(commands)); ++i) {
+    auto command = ttex_ns(D2MCommand_vec_at(commands, i));
+    uint8_t type = command->type;
+    if (type > ttex_ns(D2MCommandType_FINISH) ||
+        (type == ttex_ns(D2MCommandType_ENQUEUE_PROGRAM)
+             ? command->program >= program_count
+             : type != ttex_ns(D2MCommandType_FINISH) &&
+                   (command->dst >= buffer_count ||
+                    command->src >= buffer_count)))
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "D2M entry %zu command %zu is malformed", entry,
+                              i);
+  }
+  return iree_ok_status();
+}
+
 static bool iree_hal_tt_is_supported_builtin(uint32_t builtin_program) {
   switch (builtin_program) {
   case TT_IREE_TTEX_BUILTIN_PROGRAM_CUSTOM_SFPI_ADD:
@@ -1266,6 +1339,7 @@ static bool iree_hal_tt_is_supported_builtin(uint32_t builtin_program) {
   case TT_IREE_TTEX_BUILTIN_PROGRAM_F32_LINEAR:
   case TT_IREE_TTEX_BUILTIN_PROGRAM_BF16_NATIVE:
   case TT_IREE_TTEX_BUILTIN_PROGRAM_BF16_NATIVE_TENSIX:
+  case TT_IREE_TTEX_BUILTIN_PROGRAM_D2M:
     return true;
   default:
     return false;
@@ -1579,6 +1653,8 @@ iree_hal_tt_create_program_for_builtin(iree_hal_device_t *device,
     case TT_IREE_TTEX_BUILTIN_PROGRAM_F32_LINEAR:
     case TT_IREE_TTEX_BUILTIN_PROGRAM_BF16_NATIVE:
     case TT_IREE_TTEX_BUILTIN_PROGRAM_BF16_NATIVE_TENSIX:
+    // D2M program lists build their programs at dispatch time.
+    case TT_IREE_TTEX_BUILTIN_PROGRAM_D2M:
       // Descriptor parsing is supported before device execution so compiler
       // and runtime ABI work can advance independently of the kernel.
       params->program = nullptr;
@@ -1788,7 +1864,8 @@ static iree_status_t iree_hal_tt_executable_create_ttex(
       version != TT_IREE_TTEX_VERSION_19 &&
       version != TT_IREE_TTEX_VERSION_20 &&
       version != TT_IREE_TTEX_VERSION_21 &&
-      version != TT_IREE_TTEX_VERSION_22) {
+      version != TT_IREE_TTEX_VERSION_22 &&
+      version != TT_IREE_TTEX_VERSION_23) {
     return iree_make_status(
         IREE_STATUS_UNIMPLEMENTED,
         "unsupported TTEX version %u (runtime supports versions %u-%u)",
@@ -1835,6 +1912,12 @@ static iree_status_t iree_hal_tt_executable_create_ttex(
             TT_IREE_TTEX_DISPATCH_KIND_BF16_NATIVE)
       return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                               "TTEX v20-v22 are reserved for BF16 native dispatches");
+    if ((version == TT_IREE_TTEX_VERSION_23) !=
+        (ttex_ns(EntryPointDef_dispatch_kind(fb_ep)) ==
+         TT_IREE_TTEX_DISPATCH_KIND_D2M_PROGRAM_LIST))
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "TTEX v23 holds only D2M program lists, and D2M "
+                              "program lists require v23");
     if (!iree_hal_tt_is_supported_builtin(builtin_program)) {
       return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                               "TTEX entry point %zu uses unsupported builtin "
@@ -1998,6 +2081,9 @@ static iree_status_t iree_hal_tt_executable_create_ttex(
                                 "TTEX linear requires version 8");
       }
       IREE_RETURN_IF_ERROR(iree_hal_tt_validate_linear_desc(fb_ep));
+    } else if (dispatch_kind == TT_IREE_TTEX_DISPATCH_KIND_D2M_PROGRAM_LIST) {
+      IREE_RETURN_IF_ERROR(iree_hal_tt_validate_d2m_program_list(
+          ttex_ns(EntryPointDef_d2m(fb_ep)), i));
     } else {
       return iree_make_status(
           IREE_STATUS_INVALID_ARGUMENT,
@@ -2193,6 +2279,10 @@ static iree_status_t iree_hal_tt_executable_create_ttex(
     } else if (ep->dispatch_kind == TT_IREE_TTEX_DISPATCH_KIND_LINEAR) {
       iree_hal_tt_copy_linear_desc(ttex_ns(EntryPointDef_linear(fb_ep)),
                                    &ep->kernel_params.linear);
+    } else if (ep->dispatch_kind ==
+               TT_IREE_TTEX_DISPATCH_KIND_D2M_PROGRAM_LIST) {
+      // Points into owned_data, valid for the executable's lifetime.
+      ep->kernel_params.d2m_program_list = ttex_ns(EntryPointDef_d2m(fb_ep));
     }
 
     // Create TT-Metal program for this builtin
