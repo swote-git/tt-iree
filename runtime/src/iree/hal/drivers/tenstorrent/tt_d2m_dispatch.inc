@@ -243,15 +243,36 @@ iree_status_t HostCopy(tt_d2m_ns(D2MBufferDef_table_t) src_def,
 struct ProgramArgs {
   tt_d2m_ns(D2MProgramDef_table_t) program;
   const std::vector<std::shared_ptr<distributed::MeshBuffer>> *device;
+  metal::Program *metal_program;
 };
 
+// Device buffer of program operand `index`, or an error for semaphores and
+// buffers that are not live.
+iree_status_t OperandBuffer(const ProgramArgs &ctx, uint32_t index,
+                            distributed::MeshBuffer **out) {
+  auto operands = tt_d2m_ns(D2MProgramDef_args(ctx.program));
+  if (index >= flatbuffers_uint32_vec_len(operands))
+    return iree_make_status(IREE_STATUS_OUT_OF_RANGE, "D2M buffer index");
+  const uint32_t buffer = flatbuffers_uint32_vec_at(operands, index);
+  if (buffer >= ctx.device->size() || !(*ctx.device)[buffer])
+    return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                            "D2M program uses a buffer that is not live");
+  *out = (*ctx.device)[buffer].get();
+  return iree_ok_status();
+}
+
 // tt-mlir processRuntimeArgs / processCompileArgs for the argument kinds the
-// compiler emits for tt-iree (CB ports, buffer addresses, tensor accessors).
+// compiler emits for tt-iree (CB ports, buffer addresses, tensor accessors,
+// local semaphores). Like tt-mlir's runtime, every local semaphore argument
+// creates a semaphore on `cores`.
 iree_status_t ResolveArgs(const ProgramArgs &ctx,
                           tt_d2m_ns(D2MKernelArg_vec_t) args, bool compile_time,
+                          const metal::CoreRangeSet &cores,
                           std::vector<uint32_t> *out) {
   auto cb_ports = tt_d2m_ns(D2MProgramDef_cb_ports(ctx.program));
   auto operands = tt_d2m_ns(D2MProgramDef_args(ctx.program));
+  auto semaphores =
+      tt_d2m_ns(D2MProgramDef_semaphore_initial_values(ctx.program));
   for (size_t i = 0; i < tt_d2m_ns(D2MKernelArg_vec_len(args)); ++i) {
     const auto *arg = tt_d2m_ns(D2MKernelArg_vec_at(args, i));
     const uint32_t index = arg->operand_index;
@@ -262,12 +283,8 @@ iree_status_t ResolveArgs(const ProgramArgs &ctx,
       out->push_back(flatbuffers_uint32_vec_at(cb_ports, index));
       break;
     case tt_d2m_ns(D2MKernelArgType_BUFFER_ADDRESS): {
-      if (index >= flatbuffers_uint32_vec_len(operands))
-        return iree_make_status(IREE_STATUS_OUT_OF_RANGE, "D2M buffer index");
-      const auto &buffer = (*ctx.device)[flatbuffers_uint32_vec_at(operands, index)];
-      if (!buffer)
-        return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
-                                "D2M program uses a buffer that is not live");
+      distributed::MeshBuffer *buffer = nullptr;
+      IREE_RETURN_IF_ERROR(OperandBuffer(ctx, index, &buffer));
       out->push_back(static_cast<uint32_t>(buffer->address()));
       break;
     }
@@ -275,14 +292,23 @@ iree_status_t ResolveArgs(const ProgramArgs &ctx,
       if (!compile_time)
         return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                                 "D2M tensor accessor args are compile-time only");
-      if (index >= flatbuffers_uint32_vec_len(operands))
-        return iree_make_status(IREE_STATUS_OUT_OF_RANGE, "D2M buffer index");
-      const auto &buffer = (*ctx.device)[flatbuffers_uint32_vec_at(operands, index)];
-      if (!buffer)
-        return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
-                                "D2M program uses a buffer that is not live");
-      std::vector<uint32_t> ct = metal::TensorAccessorArgs(*buffer).get_compile_time_args();
+      distributed::MeshBuffer *buffer = nullptr;
+      IREE_RETURN_IF_ERROR(OperandBuffer(ctx, index, &buffer));
+      std::vector<uint32_t> ct =
+          metal::TensorAccessorArgs(*buffer).get_compile_time_args();
       out->insert(out->end(), ct.begin(), ct.end());
+      break;
+    }
+    case tt_d2m_ns(D2MKernelArgType_LOCAL_SEMAPHORE): {
+      if (!semaphores || index >= flatbuffers_uint32_vec_len(operands) ||
+          flatbuffers_uint32_vec_at(operands, index) !=
+              TT_IREE_TTEX_D2M_NO_BUFFER)
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "D2M local semaphore argument names no "
+                                "semaphore");
+      out->push_back(metal::CreateSemaphore(
+          *ctx.metal_program, cores,
+          flatbuffers_uint32_vec_at(semaphores, index)));
       break;
     }
     default:
@@ -300,7 +326,7 @@ iree_status_t BuildProgram(
     const std::vector<std::shared_ptr<distributed::MeshBuffer>> &device,
     metal::Program *out_program) {
   metal::Program program = metal::CreateProgram();
-  ProgramArgs ctx{program_def, &device};
+  ProgramArgs ctx{program_def, &device, &program};
   auto kernels = tt_d2m_ns(D2MProgramDef_kernels(program_def));
   for (size_t k = 0; k < tt_d2m_ns(D2MKernelDef_vec_len(kernels)); ++k) {
     auto kernel = tt_d2m_ns(D2MKernelDef_vec_at(kernels, k));
@@ -308,11 +334,12 @@ iree_status_t BuildProgram(
         ToCoreRangeSet(tt_d2m_ns(D2MKernelDef_core_ranges(kernel)));
     std::vector<uint32_t> ct, crt, rt;
     IREE_RETURN_IF_ERROR(ResolveArgs(ctx, tt_d2m_ns(D2MKernelDef_ct_args(kernel)),
-                                     /*compile_time=*/true, &ct));
-    IREE_RETURN_IF_ERROR(ResolveArgs(
-        ctx, tt_d2m_ns(D2MKernelDef_common_rt_args(kernel)), false, &crt));
+                                     /*compile_time=*/true, cores, &ct));
+    IREE_RETURN_IF_ERROR(
+        ResolveArgs(ctx, tt_d2m_ns(D2MKernelDef_common_rt_args(kernel)),
+                    /*compile_time=*/false, cores, &crt));
     IREE_RETURN_IF_ERROR(ResolveArgs(ctx, tt_d2m_ns(D2MKernelDef_rt_args(kernel)),
-                                     false, &rt));
+                                     /*compile_time=*/false, cores, &rt));
     std::variant<metal::DataMovementConfig, metal::ComputeConfig> config;
     if (tt_d2m_ns(D2MKernelDef_type(kernel)) ==
         tt_d2m_ns(D2MKernelType_DATA_MOVEMENT)) {

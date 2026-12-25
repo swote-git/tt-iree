@@ -441,9 +441,14 @@ typedef struct tt_iree_ttex_d2m_kernel_desc_t {
   const tt_iree_ttex_d2m_kernel_arg_t *rt_args;
 } tt_iree_ttex_d2m_kernel_desc_t;
 
+// D2MProgramDef.args entry of a local semaphore arg.
+#define TT_IREE_TTEX_D2M_NO_BUFFER 0xFFFFFFFFu
+
 typedef struct tt_iree_ttex_d2m_program_desc_t {
   iree_host_size_t arg_count;
   const uint32_t *args;
+  // arg_count initial values of local semaphore args, or NULL without any.
+  const uint32_t *semaphore_initial_values;
   iree_host_size_t cb_count;
   const uint32_t *cb_ports;
   const uint32_t *cb_buffers;

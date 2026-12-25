@@ -1298,8 +1298,22 @@ static iree_status_t iree_hal_tt_validate_d2m_program_list(
                             "D2M entry %zu binding counts do not match", entry);
   for (size_t i = 0; i < program_count; ++i) {
     auto program = ttex_ns(D2MProgramDef_vec_at(programs, i));
-    IREE_RETURN_IF_ERROR(check_indices(ttex_ns(D2MProgramDef_args(program)),
-                                       buffer_count, "program arg"));
+    auto args = ttex_ns(D2MProgramDef_args(program));
+    auto semaphores = ttex_ns(D2MProgramDef_semaphore_initial_values(program));
+    if (semaphores &&
+        flatbuffers_uint32_vec_len(semaphores) != flatbuffers_uint32_vec_len(args))
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "D2M entry %zu program %zu semaphore values do "
+                              "not match its args",
+                              entry, i);
+    for (size_t j = 0; j < flatbuffers_uint32_vec_len(args); ++j) {
+      const uint32_t arg = flatbuffers_uint32_vec_at(args, j);
+      if (arg >= buffer_count &&
+          !(semaphores && arg == TT_IREE_TTEX_D2M_NO_BUFFER))
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "D2M entry %zu program arg index out of range",
+                                entry);
+    }
     IREE_RETURN_IF_ERROR(check_indices(
         ttex_ns(D2MProgramDef_cb_buffers(program)), buffer_count, "CB"));
     if (flatbuffers_uint32_vec_len(ttex_ns(D2MProgramDef_cb_ports(program))) !=

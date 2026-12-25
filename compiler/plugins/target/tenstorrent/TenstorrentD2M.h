@@ -101,7 +101,10 @@ struct D2MKernel {
 };
 
 struct D2MProgram {
+  // Buffer indices; TT_IREE_TTEX_D2M_NO_BUFFER for local semaphores.
   std::vector<uint32_t> args;
+  // Per arg; empty when the program has no local semaphores.
+  std::vector<uint32_t> semaphoreInitialValues;
   std::vector<uint32_t> cbPorts;
   std::vector<uint32_t> cbBuffers;
   std::vector<D2MKernel> kernels;

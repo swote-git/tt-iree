@@ -298,7 +298,9 @@ static iree_status_t tt_iree_validate_d2m_program_list(
   for (iree_host_size_t i = 0; i < d2m.program_count; ++i) {
     const auto &program = d2m.programs[i];
     for (iree_host_size_t j = 0; j < program.arg_count; ++j)
-      if (!check_buffer(program.args[j]))
+      if (!check_buffer(program.args[j]) &&
+          !(program.args[j] == TT_IREE_TTEX_D2M_NO_BUFFER &&
+            program.semaphore_initial_values))
         return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                                 "D2M program %zu arg %zu names no buffer", i,
                                 j);
@@ -354,8 +356,19 @@ static ns(D2MProgramListDef_ref_t) tt_iree_build_d2m_program_list(
                                                     program.cb_count);
     auto kernel_vec =
         ns(D2MKernelDef_vec_create)(builder, kernels.data(), kernels.size());
-    programs[i] =
-        ns(D2MProgramDef_create(builder, args, ports, cb_buffers, kernel_vec));
+    flatbuffers_uint32_vec_ref_t semaphores = 0;
+    if (program.semaphore_initial_values)
+      semaphores = flatbuffers_uint32_vec_create(
+          builder, program.semaphore_initial_values, program.arg_count);
+    // flatcc's _create rejects a null offset, and semaphores are optional.
+    ns(D2MProgramDef_start(builder));
+    ns(D2MProgramDef_args_add(builder, args));
+    ns(D2MProgramDef_cb_ports_add(builder, ports));
+    ns(D2MProgramDef_cb_buffers_add(builder, cb_buffers));
+    ns(D2MProgramDef_kernels_add(builder, kernel_vec));
+    if (semaphores)
+      ns(D2MProgramDef_semaphore_initial_values_add(builder, semaphores));
+    programs[i] = ns(D2MProgramDef_end(builder));
     if (!programs[i])
       return 0;
   }

@@ -550,6 +550,7 @@ LogicalResult appendKernelArgs(Operation *anchor,
     }
     if (*type != TT_IREE_TTEX_D2M_ARG_CB_PORT &&
         *type != TT_IREE_TTEX_D2M_ARG_BUFFER_ADDRESS &&
+        *type != TT_IREE_TTEX_D2M_ARG_LOCAL_SEMAPHORE &&
         *type != TT_IREE_TTEX_D2M_ARG_TENSOR_ACCESSOR_ARGS) {
       return anchor->emitError(
                  "D2M: kernel argument type not supported by tt-iree yet: ")
@@ -734,17 +735,32 @@ LogicalResult serializeD2MTTMetalModule(ModuleOp root, D2MDispatch &out) {
         return op.emitError("D2M: fabric programs are not supported");
       }
       D2MProgram program;
+      SmallVector<uint32_t> semaphoreInitialValues;
+      bool hasSemaphores = false;
       for (Value arg : enqueue.getArgs()) {
+        if (auto semaphore =
+                arg.getDefiningOp<ttmetal::CreateLocalSemaphoreOp>()) {
+          std::optional<uint32_t> initial = semaphore.getInitialValue();
+          program.args.push_back(TT_IREE_TTEX_D2M_NO_BUFFER);
+          semaphoreInitialValues.push_back(initial.value_or(0));
+          hasSemaphores = true;
+          continue;
+        }
         if (!isa<MemRefType>(arg.getType())) {
           return op.emitError(
-              "D2M: semaphore and scalar program arguments are not supported "
-              "yet");
+              "D2M: only buffer and local semaphore program arguments are "
+              "supported");
         }
         FailureOr<uint32_t> index = lookup(&op, arg);
         if (failed(index)) {
           return failure();
         }
         program.args.push_back(*index);
+        semaphoreInitialValues.push_back(0);
+      }
+      if (hasSemaphores) {
+        program.semaphoreInitialValues.assign(semaphoreInitialValues.begin(),
+                                              semaphoreInitialValues.end());
       }
       for (auto [port, cb] :
            llvm::zip(enqueue.getCbPorts(), enqueue.getCbs())) {
@@ -781,7 +797,9 @@ LogicalResult serializeD2MTTMetalModule(ModuleOp root, D2MDispatch &out) {
         }
         out.outputBuffers.push_back(*index);
       }
-    } else if (isa<arith::ConstantOp>(op)) {
+    } else if (isa<arith::ConstantOp, ttmetal::CreateLocalSemaphoreOp>(op)) {
+      // Local semaphores are created per kernel argument (see
+      // D2MProgramDef.semaphore_initial_values).
       continue;
     } else {
       return op.emitError("D2M: host op not supported by tt-iree: ")
@@ -867,6 +885,9 @@ void buildD2MDispatchDesc(const D2MDispatch &dispatch, D2MDispatchDesc &out) {
     desc = {};
     desc.arg_count = program.args.size();
     desc.args = program.args.data();
+    desc.semaphore_initial_values = program.semaphoreInitialValues.empty()
+                                        ? nullptr
+                                        : program.semaphoreInitialValues.data();
     desc.cb_count = program.cbPorts.size();
     desc.cb_ports = program.cbPorts.data();
     desc.cb_buffers = program.cbBuffers.data();
