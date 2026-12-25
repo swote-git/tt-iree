@@ -322,21 +322,28 @@ FailureOr<D2MDispatch> compileDispatchWithD2M(func::FuncOp funcOp,
     return fail("ttir-to-ttmetal-pipeline failed");
   }
 
-  D2MDispatch result;
-  result.inputs = adapted->inputs;
-  result.outputs = adapted->outputs;
-  {
-    llvm::raw_string_ostream os(result.ttmetalModule);
-    (*module)->print(os, OpPrintingFlags().printGenericOpForm());
-  }
-  dumpFile(options, exportName, ".ttmetal.mlir", result.ttmetalModule);
   if (!options.dumpDir.empty()) {
+    std::string ttmetal;
+    llvm::raw_string_ostream ttmetalStream(ttmetal);
+    (*module)->print(ttmetalStream, OpPrintingFlags().printGenericOpForm());
+    dumpFile(options, exportName, ".ttmetal.mlir", ttmetal);
     std::string kernels;
     llvm::raw_string_ostream os(kernels);
     if (failed(mlir::tt::ttkernel::translateTopLevelKernelsToCpp(*module, os))) {
       return fail("TTKernel to C++ translation failed");
     }
     dumpFile(options, exportName, ".kernels.cpp", kernels);
+  }
+
+  D2MDispatch result;
+  result.inputBindings = adapted->inputs;
+  result.outputBindings = adapted->outputs;
+  if (failed(serializeD2MTTMetalModule(*module, result))) {
+    return fail("cannot serialize the TTMetal program list");
+  }
+  if (result.inputBuffers.size() != result.inputBindings.size() ||
+      result.outputBuffers.size() != result.outputBindings.size()) {
+    return fail("TTMetal function signature does not match the dispatch");
   }
   return result;
 }

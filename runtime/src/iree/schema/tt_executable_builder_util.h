@@ -48,8 +48,10 @@ extern "C" {
 // BF16 Tensix programs run the epilogue on the SFPU and stream FP32 epilogue
 // operand tiles through CBs 26-31. Accepts the v20/v21 layouts.
 #define TT_IREE_TTEX_VERSION_22 22u
+// v23: every entry is a D2M program list (dispatch kind D2M_PROGRAM_LIST).
+#define TT_IREE_TTEX_VERSION_23 23u
 #define TT_IREE_TTEX_CURRENT_VERSION TT_IREE_TTEX_VERSION_18
-#define TT_IREE_TTEX_MAX_KNOWN_VERSION TT_IREE_TTEX_VERSION_22
+#define TT_IREE_TTEX_MAX_KNOWN_VERSION TT_IREE_TTEX_VERSION_23
 
 // BuiltinProgram enum values shared by the compiler, runtime, and tests.
 // Must stay in sync with BuiltinProgram in tt_executable_def.fbs.
@@ -67,6 +69,7 @@ typedef enum tt_iree_ttex_builtin_program_e {
   TT_IREE_TTEX_BUILTIN_PROGRAM_F32_LINEAR = 10,
   TT_IREE_TTEX_BUILTIN_PROGRAM_BF16_NATIVE = 11,
   TT_IREE_TTEX_BUILTIN_PROGRAM_BF16_NATIVE_TENSIX = 12,
+  TT_IREE_TTEX_BUILTIN_PROGRAM_D2M = 13,
 } tt_iree_ttex_builtin_program_e;
 
 typedef enum tt_iree_ttex_dispatch_kind_e {
@@ -79,6 +82,7 @@ typedef enum tt_iree_ttex_dispatch_kind_e {
   TT_IREE_TTEX_DISPATCH_KIND_SCALAR_DIV = 6,
   TT_IREE_TTEX_DISPATCH_KIND_LINEAR = 7,
   TT_IREE_TTEX_DISPATCH_KIND_BF16_NATIVE = 8,
+  TT_IREE_TTEX_DISPATCH_KIND_D2M_PROGRAM_LIST = 9,
 } tt_iree_ttex_dispatch_kind_e;
 
 // Returns whether an opcode and descriptor family form a valid TTEX dispatch.
@@ -111,6 +115,8 @@ tt_iree_ttex_builtin_matches_dispatch_kind(uint32_t builtin_program,
   case TT_IREE_TTEX_DISPATCH_KIND_BF16_NATIVE:
     return builtin_program == TT_IREE_TTEX_BUILTIN_PROGRAM_BF16_NATIVE ||
            builtin_program == TT_IREE_TTEX_BUILTIN_PROGRAM_BF16_NATIVE_TENSIX;
+  case TT_IREE_TTEX_DISPATCH_KIND_D2M_PROGRAM_LIST:
+    return builtin_program == TT_IREE_TTEX_BUILTIN_PROGRAM_D2M;
   default:
     return false;
   }
@@ -324,6 +330,155 @@ typedef struct tt_iree_ttex_linear_desc_t {
   uint32_t k;
 } tt_iree_ttex_linear_desc_t;
 
+// ---------------------------------------------------------------------------
+// v23 D2M program list. Field semantics match the D2M* tables in
+// tt_executable_def.fbs. Arrays are borrowed; they must stay alive until the
+// builder returns.
+// ---------------------------------------------------------------------------
+
+typedef enum tt_iree_ttex_d2m_buffer_kind_e {
+  TT_IREE_TTEX_D2M_BUFFER_HOST = 0,
+  TT_IREE_TTEX_D2M_BUFFER_DRAM = 1,
+  TT_IREE_TTEX_D2M_BUFFER_L1 = 2,
+} tt_iree_ttex_d2m_buffer_kind_e;
+
+typedef enum tt_iree_ttex_d2m_kernel_arg_type_e {
+  TT_IREE_TTEX_D2M_ARG_CB_PORT = 0,
+  TT_IREE_TTEX_D2M_ARG_BUFFER_ADDRESS = 1,
+  TT_IREE_TTEX_D2M_ARG_LOCAL_SEMAPHORE = 2,
+  TT_IREE_TTEX_D2M_ARG_NAMED_ARGUMENT = 3,
+  TT_IREE_TTEX_D2M_ARG_GLOBAL_SEMAPHORE = 4,
+  TT_IREE_TTEX_D2M_ARG_SCALAR = 5,
+  TT_IREE_TTEX_D2M_ARG_TENSOR_ACCESSOR_ARGS = 6,
+} tt_iree_ttex_d2m_kernel_arg_type_e;
+
+typedef enum tt_iree_ttex_d2m_kernel_type_e {
+  TT_IREE_TTEX_D2M_KERNEL_DATA_MOVEMENT = 0,
+  TT_IREE_TTEX_D2M_KERNEL_COMPUTE = 1,
+} tt_iree_ttex_d2m_kernel_type_e;
+
+typedef enum tt_iree_ttex_d2m_command_type_e {
+  TT_IREE_TTEX_D2M_COMMAND_HOST_ALLOC = 0,
+  TT_IREE_TTEX_D2M_COMMAND_CREATE_BUFFER = 1,
+  TT_IREE_TTEX_D2M_COMMAND_DEALLOCATE_BUFFER = 2,
+  TT_IREE_TTEX_D2M_COMMAND_WRITE_BUFFER = 3,
+  TT_IREE_TTEX_D2M_COMMAND_READ_BUFFER = 4,
+  TT_IREE_TTEX_D2M_COMMAND_HOST_COPY = 5,
+  TT_IREE_TTEX_D2M_COMMAND_ENQUEUE_PROGRAM = 6,
+  TT_IREE_TTEX_D2M_COMMAND_FINISH = 7,
+} tt_iree_ttex_d2m_command_type_e;
+
+typedef struct tt_iree_ttex_d2m_core_range_t {
+  int32_t y, x, size_y, size_x;
+} tt_iree_ttex_d2m_core_range_t;
+
+typedef struct tt_iree_ttex_d2m_sharded_config_t {
+  uint64_t size;
+  uint64_t page_size;
+  iree_host_size_t shard_core_range_count;
+  const tt_iree_ttex_d2m_core_range_t *shard_core_ranges;
+  int32_t shard_shape[2];
+  int32_t page_shape[2];
+  int32_t tensor_shape_in_pages[2];
+  iree_host_size_t dist_rank;
+  const uint32_t *dist_tensor_shape_in_pages;
+  const uint32_t *dist_shard_shape_in_pages;
+  iree_host_size_t dist_core_count;
+  const int32_t *dist_cores; // dist_core_count (y, x) pairs
+} tt_iree_ttex_d2m_sharded_config_t;
+
+typedef struct tt_iree_ttex_d2m_interleaved_config_t {
+  uint64_t size;
+  uint64_t page_size;
+} tt_iree_ttex_d2m_interleaved_config_t;
+
+typedef struct tt_iree_ttex_d2m_cb_config_t {
+  iree_host_size_t core_range_count;
+  const tt_iree_ttex_d2m_core_range_t *core_ranges;
+  uint64_t total_size;
+  uint64_t page_size;
+  uint64_t num_buffers;
+} tt_iree_ttex_d2m_cb_config_t;
+
+typedef struct tt_iree_ttex_d2m_buffer_desc_t {
+  uint8_t kind; // tt_iree_ttex_d2m_buffer_kind_e
+  uint64_t address;
+  uint8_t data_type; // D2MDataType
+  iree_host_size_t rank;
+  const int64_t *shape;        // host buffers
+  const int64_t *host_strides; // host buffers
+  uint64_t host_volume;
+  uint32_t element_size;
+  const tt_iree_ttex_d2m_sharded_config_t *sharded;         // may be NULL
+  const tt_iree_ttex_d2m_interleaved_config_t *interleaved; // may be NULL
+  const tt_iree_ttex_d2m_cb_config_t *circular_buffer;      // may be NULL
+} tt_iree_ttex_d2m_buffer_desc_t;
+
+typedef struct tt_iree_ttex_d2m_kernel_arg_t {
+  uint8_t type; // tt_iree_ttex_d2m_kernel_arg_type_e
+  uint32_t operand_index;
+} tt_iree_ttex_d2m_kernel_arg_t;
+
+typedef struct tt_iree_ttex_d2m_kernel_desc_t {
+  const char *symbol;
+  const char *source;
+  uint8_t type; // tt_iree_ttex_d2m_kernel_type_e
+  iree_host_size_t core_range_count;
+  const tt_iree_ttex_d2m_core_range_t *core_ranges;
+  uint8_t dm_processor;
+  uint8_t noc_index;
+  uint8_t math_fidelity;
+  bool fp32_dest_acc_en;
+  bool dst_full_sync_en;
+  bool math_approx_mode;
+  iree_host_size_t unpack_to_dest_mode_count;
+  const uint8_t *unpack_to_dest_mode;
+  iree_host_size_t ct_arg_count;
+  const tt_iree_ttex_d2m_kernel_arg_t *ct_args;
+  iree_host_size_t common_rt_arg_count;
+  const tt_iree_ttex_d2m_kernel_arg_t *common_rt_args;
+  iree_host_size_t rt_arg_count;
+  const tt_iree_ttex_d2m_kernel_arg_t *rt_args;
+} tt_iree_ttex_d2m_kernel_desc_t;
+
+typedef struct tt_iree_ttex_d2m_program_desc_t {
+  iree_host_size_t arg_count;
+  const uint32_t *args;
+  iree_host_size_t cb_count;
+  const uint32_t *cb_ports;
+  const uint32_t *cb_buffers;
+  iree_host_size_t kernel_count;
+  const tt_iree_ttex_d2m_kernel_desc_t *kernels;
+} tt_iree_ttex_d2m_program_desc_t;
+
+typedef struct tt_iree_ttex_d2m_command_t {
+  uint8_t type; // tt_iree_ttex_d2m_command_type_e
+  uint32_t src;
+  uint32_t dst;
+  uint32_t program;
+} tt_iree_ttex_d2m_command_t;
+
+typedef struct tt_iree_ttex_d2m_binding_ref_t {
+  uint32_t binding;
+  uint64_t byte_offset;
+  uint64_t byte_length;
+} tt_iree_ttex_d2m_binding_ref_t;
+
+typedef struct tt_iree_ttex_d2m_program_list_desc_t {
+  iree_host_size_t buffer_count;
+  const tt_iree_ttex_d2m_buffer_desc_t *buffers;
+  iree_host_size_t input_count;
+  const uint32_t *inputs;
+  const tt_iree_ttex_d2m_binding_ref_t *input_bindings;
+  iree_host_size_t output_count;
+  const uint32_t *outputs;
+  const tt_iree_ttex_d2m_binding_ref_t *output_bindings;
+  iree_host_size_t program_count;
+  const tt_iree_ttex_d2m_program_desc_t *programs;
+  iree_host_size_t command_count;
+  const tt_iree_ttex_d2m_command_t *commands;
+} tt_iree_ttex_d2m_program_list_desc_t;
+
 // Describes a single entry point to be serialized into a TTEX blob.
 // v17 BF16 storage, explicit IR rounding, device FP32 contraction accumulation.
 // Slots 0/1 are matrix operands, 2 is output; remaining slots are epilogue
@@ -357,6 +512,8 @@ typedef struct tt_iree_ttex_entry_point_desc_t {
   tt_iree_ttex_bf16_native_desc_t bf16_native;
   const tt_iree_ttex_aot_kernel_bundle_desc_t *aot_kernel_bundle;
   const tt_iree_spatial_plan_t *spatial_plan;
+  // v23 D2M program list; required for D2M_PROGRAM_LIST entries.
+  const tt_iree_ttex_d2m_program_list_desc_t *d2m;
 } tt_iree_ttex_entry_point_desc_t;
 
 // Builds a complete TTEX FlatBuffer from the given entry point descriptors.

@@ -50,10 +50,12 @@ if(TT_IREE_BUILD_D2M)
   target_sources(TenstorrentTarget PRIVATE
     TenstorrentD2M.h
     TenstorrentD2M.cpp
+    TenstorrentD2MSerializer.cpp
   )
   target_compile_definitions(TenstorrentTarget PRIVATE TT_IREE_ENABLE_D2M=1)
   # The vendored code is built with assertions; its headers rely on them too.
-  set_source_files_properties(TenstorrentD2M.cpp PROPERTIES
+  set_source_files_properties(TenstorrentD2M.cpp TenstorrentD2MSerializer.cpp
+    PROPERTIES
     COMPILE_OPTIONS "-UNDEBUG;-Wno-deprecated-declarations")
   get_property(_tt_d2m_libs GLOBAL PROPERTY TT_D2M_LIBRARIES)
   target_link_libraries(TenstorrentTarget PRIVATE

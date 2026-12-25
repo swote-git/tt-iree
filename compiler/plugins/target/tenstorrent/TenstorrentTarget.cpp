@@ -2419,6 +2419,15 @@ LogicalResult TenstorrentTargetBackend::serializeExecutable(
   std::vector<SerializedAOTBundleStorage> aotBundleStorage;
   aotBundleStorage.reserve(exportCount);
 #endif
+#ifdef TT_IREE_ENABLE_D2M
+  // D2M program lists and the descriptors pointing into them; heap-allocated
+  // so the pointers stay valid until the TTEX blob is built.
+  struct D2MEntryStorage {
+    tenstorrent::D2MDispatch dispatch;
+    tenstorrent::D2MDispatchDesc desc;
+  };
+  std::vector<std::unique_ptr<D2MEntryStorage>> d2mStorage;
+#endif
 
   for (auto exportOp : exportOps) {
     nameStorage.push_back(exportOp.getName().str());
@@ -2453,9 +2462,19 @@ LogicalResult TenstorrentTargetBackend::serializeExecutable(
       if (failed(d2mDispatch)) {
         return failure();
       }
-      return exportOp.emitError(
-          "D2M: serializing D2M program lists into TTEX is not implemented "
-          "yet");
+      auto storage = std::make_unique<D2MEntryStorage>();
+      storage->dispatch = std::move(*d2mDispatch);
+      tenstorrent::buildD2MDispatchDesc(storage->dispatch, storage->desc);
+      desc.constant_count = inferConstantCount(exportOp);
+      desc.binding_count = inferBindingCount(exportOp);
+      desc.flags = 0;
+      inferWorkgroupSize(exportOp, desc);
+      desc.builtin_program = TT_IREE_TTEX_BUILTIN_PROGRAM_D2M;
+      desc.dispatch_kind = TT_IREE_TTEX_DISPATCH_KIND_D2M_PROGRAM_LIST;
+      desc.d2m = &storage->desc.desc;
+      d2mStorage.push_back(std::move(storage));
+      entryDescs.push_back(desc);
+      continue;
 #else
       return exportOp.emitError(
           "--iree-tenstorrent-d2m requires a build with TT_IREE_BUILD_D2M=ON");
@@ -2607,10 +2626,19 @@ LogicalResult TenstorrentTargetBackend::serializeExecutable(
   // ----------------------------------------------------------------
   // 3. Build TTEX FlatBuffer.
   // ----------------------------------------------------------------
+  // v23 executables hold only D2M program lists.
+  const size_t d2mEntries = llvm::count_if(entryDescs, [](const auto &d) {
+    return d.dispatch_kind == TT_IREE_TTEX_DISPATCH_KIND_D2M_PROGRAM_LIST;
+  });
+  if (d2mEntries && d2mEntries != entryDescs.size()) {
+    return variantOp.emitError(
+        "D2M and builtin dispatches cannot share one Tenstorrent executable");
+  }
   iree_byte_span_t ttexData = {};
   iree_status_t status = tt_iree_build_ttex_executable_def_with_version(
       iree_allocator_system(),
-      llvm::any_of(entryDescs, [](const auto &d) {
+      d2mEntries ? TT_IREE_TTEX_VERSION_23
+      : llvm::any_of(entryDescs, [](const auto &d) {
         return d.dispatch_kind == TT_IREE_TTEX_DISPATCH_KIND_BF16_NATIVE;
       }) ? (sfpuEntries ? TT_IREE_TTEX_VERSION_22
             : llvm::any_of(entryDescs, [](const auto &d) {
@@ -2633,8 +2661,16 @@ LogicalResult TenstorrentTargetBackend::serializeExecutable(
       entryDescs.size(), entryDescs.data(), &ttexData);
 
   if (!iree_status_is_ok(status)) {
+    char *message = nullptr;
+    iree_host_size_t length = 0;
+    std::string details;
+    iree_allocator_t allocator = iree_allocator_system();
+    if (iree_status_to_string(status, &allocator, &message, &length)) {
+      details.assign(message, length);
+      iree_allocator_free(iree_allocator_system(), message);
+    }
     iree_status_ignore(status);
-    return variantOp.emitError("failed to build TTEX FlatBuffer");
+    return variantOp.emitError("failed to build TTEX FlatBuffer: ") << details;
   }
 
   // ----------------------------------------------------------------

@@ -134,6 +134,255 @@ static ns(SpatialPlanDef_ref_t)
                                    resource_refs, route_refs);
 }
 
+// ---------------------------------------------------------------------------
+// v23 D2M program lists
+// ---------------------------------------------------------------------------
+
+static ns(D2MCoreRange_vec_ref_t)
+    tt_iree_build_d2m_core_ranges(flatcc_builder_t *builder,
+                                  iree_host_size_t count,
+                                  const tt_iree_ttex_d2m_core_range_t *ranges) {
+  std::vector<ns(D2MCoreRange_t)> values(count);
+  for (iree_host_size_t i = 0; i < count; ++i) {
+    values[i].y = ranges[i].y;
+    values[i].x = ranges[i].x;
+    values[i].size_y = ranges[i].size_y;
+    values[i].size_x = ranges[i].size_x;
+  }
+  return ns(D2MCoreRange_vec_create)(builder, values.data(), values.size());
+}
+
+static ns(D2MKernelArg_vec_ref_t)
+    tt_iree_build_d2m_kernel_args(flatcc_builder_t *builder,
+                                  iree_host_size_t count,
+                                  const tt_iree_ttex_d2m_kernel_arg_t *args) {
+  std::vector<ns(D2MKernelArg_t)> values(count);
+  for (iree_host_size_t i = 0; i < count; ++i) {
+    values[i].type = args[i].type;
+    values[i].operand_index = args[i].operand_index;
+  }
+  return ns(D2MKernelArg_vec_create)(builder, values.data(), values.size());
+}
+
+static ns(D2MBindingRef_vec_ref_t) tt_iree_build_d2m_binding_refs(
+    flatcc_builder_t *builder, iree_host_size_t count,
+    const tt_iree_ttex_d2m_binding_ref_t *refs) {
+  std::vector<ns(D2MBindingRef_t)> values(count);
+  for (iree_host_size_t i = 0; i < count; ++i) {
+    values[i].binding = refs[i].binding;
+    values[i].byte_offset = refs[i].byte_offset;
+    values[i].byte_length = refs[i].byte_length;
+  }
+  return ns(D2MBindingRef_vec_create)(builder, values.data(), values.size());
+}
+
+static ns(D2MBufferDef_ref_t)
+    tt_iree_build_d2m_buffer(flatcc_builder_t *builder,
+                             const tt_iree_ttex_d2m_buffer_desc_t &buffer) {
+  ns(D2MShardedBufferConfig_ref_t) sharded = 0;
+  if (buffer.sharded) {
+    const auto &c = *buffer.sharded;
+    auto ranges = tt_iree_build_d2m_core_ranges(
+        builder, c.shard_core_range_count, c.shard_core_ranges);
+    auto shard_shape = flatbuffers_int32_vec_create(builder, c.shard_shape, 2);
+    auto page_shape = flatbuffers_int32_vec_create(builder, c.page_shape, 2);
+    auto tensor_pages =
+        flatbuffers_int32_vec_create(builder, c.tensor_shape_in_pages, 2);
+    auto dist_tensor = flatbuffers_uint32_vec_create(
+        builder, c.dist_tensor_shape_in_pages, c.dist_rank);
+    auto dist_shard = flatbuffers_uint32_vec_create(
+        builder, c.dist_shard_shape_in_pages, c.dist_rank);
+    auto dist_cores =
+        flatbuffers_int32_vec_create(builder, c.dist_cores, 2 * c.dist_core_count);
+    ns(D2MShardedBufferConfig_start(builder));
+    ns(D2MShardedBufferConfig_size_add(builder, c.size));
+    ns(D2MShardedBufferConfig_page_size_add(builder, c.page_size));
+    ns(D2MShardedBufferConfig_shard_core_ranges_add(builder, ranges));
+    ns(D2MShardedBufferConfig_shard_shape_add(builder, shard_shape));
+    ns(D2MShardedBufferConfig_page_shape_add(builder, page_shape));
+    ns(D2MShardedBufferConfig_tensor_shape_in_pages_add(builder, tensor_pages));
+    ns(D2MShardedBufferConfig_dist_tensor_shape_in_pages_add(builder,
+                                                             dist_tensor));
+    ns(D2MShardedBufferConfig_dist_shard_shape_in_pages_add(builder,
+                                                            dist_shard));
+    ns(D2MShardedBufferConfig_dist_cores_add(builder, dist_cores));
+    sharded = ns(D2MShardedBufferConfig_end(builder));
+  }
+  ns(D2MInterleavedBufferConfig_ref_t) interleaved = 0;
+  if (buffer.interleaved) {
+    interleaved = ns(D2MInterleavedBufferConfig_create(
+        builder, buffer.interleaved->size, buffer.interleaved->page_size));
+  }
+  ns(D2MCircularBufferConfig_ref_t) cb = 0;
+  if (buffer.circular_buffer) {
+    const auto &c = *buffer.circular_buffer;
+    auto ranges =
+        tt_iree_build_d2m_core_ranges(builder, c.core_range_count, c.core_ranges);
+    cb = ns(D2MCircularBufferConfig_create(builder, ranges, c.total_size,
+                                           c.page_size, c.num_buffers));
+  }
+  flatbuffers_int64_vec_ref_t shape = 0, strides = 0;
+  if (buffer.rank) {
+    shape = flatbuffers_int64_vec_create(builder, buffer.shape, buffer.rank);
+    strides =
+        flatbuffers_int64_vec_create(builder, buffer.host_strides, buffer.rank);
+  }
+  ns(D2MBufferDef_start(builder));
+  ns(D2MBufferDef_kind_add(builder, buffer.kind));
+  ns(D2MBufferDef_address_add(builder, buffer.address));
+  ns(D2MBufferDef_data_type_add(builder, buffer.data_type));
+  if (shape) {
+    ns(D2MBufferDef_shape_add(builder, shape));
+    ns(D2MBufferDef_host_strides_add(builder, strides));
+  }
+  ns(D2MBufferDef_host_volume_add(builder, buffer.host_volume));
+  ns(D2MBufferDef_element_size_add(builder, buffer.element_size));
+  if (sharded)
+    ns(D2MBufferDef_sharded_add(builder, sharded));
+  if (interleaved)
+    ns(D2MBufferDef_interleaved_add(builder, interleaved));
+  if (cb)
+    ns(D2MBufferDef_circular_buffer_add(builder, cb));
+  return ns(D2MBufferDef_end(builder));
+}
+
+static ns(D2MKernelDef_ref_t)
+    tt_iree_build_d2m_kernel(flatcc_builder_t *builder,
+                             const tt_iree_ttex_d2m_kernel_desc_t &kernel) {
+  auto symbol = flatbuffers_string_create_str(builder,
+                                              kernel.symbol ? kernel.symbol : "");
+  auto source = flatbuffers_string_create_str(builder,
+                                              kernel.source ? kernel.source : "");
+  auto ranges = tt_iree_build_d2m_core_ranges(builder, kernel.core_range_count,
+                                              kernel.core_ranges);
+  auto unpack = flatbuffers_uint8_vec_create(builder, kernel.unpack_to_dest_mode,
+                                             kernel.unpack_to_dest_mode_count);
+  auto ct = tt_iree_build_d2m_kernel_args(builder, kernel.ct_arg_count,
+                                          kernel.ct_args);
+  auto crt = tt_iree_build_d2m_kernel_args(builder, kernel.common_rt_arg_count,
+                                           kernel.common_rt_args);
+  auto rt = tt_iree_build_d2m_kernel_args(builder, kernel.rt_arg_count,
+                                          kernel.rt_args);
+  ns(D2MKernelDef_start(builder));
+  ns(D2MKernelDef_symbol_add(builder, symbol));
+  ns(D2MKernelDef_source_add(builder, source));
+  ns(D2MKernelDef_type_add(builder, kernel.type));
+  ns(D2MKernelDef_core_ranges_add(builder, ranges));
+  ns(D2MKernelDef_dm_processor_add(builder, kernel.dm_processor));
+  ns(D2MKernelDef_noc_index_add(builder, kernel.noc_index));
+  ns(D2MKernelDef_math_fidelity_add(builder, kernel.math_fidelity));
+  ns(D2MKernelDef_fp32_dest_acc_en_add(builder, kernel.fp32_dest_acc_en));
+  ns(D2MKernelDef_dst_full_sync_en_add(builder, kernel.dst_full_sync_en));
+  ns(D2MKernelDef_math_approx_mode_add(builder, kernel.math_approx_mode));
+  ns(D2MKernelDef_unpack_to_dest_mode_add(builder, unpack));
+  ns(D2MKernelDef_ct_args_add(builder, ct));
+  ns(D2MKernelDef_common_rt_args_add(builder, crt));
+  ns(D2MKernelDef_rt_args_add(builder, rt));
+  return ns(D2MKernelDef_end(builder));
+}
+
+static iree_status_t tt_iree_validate_d2m_program_list(
+    const tt_iree_ttex_d2m_program_list_desc_t &d2m) {
+  auto check_buffer = [&](uint32_t index) {
+    return index < d2m.buffer_count;
+  };
+  for (iree_host_size_t i = 0; i < d2m.input_count; ++i)
+    if (!check_buffer(d2m.inputs[i]))
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "D2M input %zu names no buffer", i);
+  for (iree_host_size_t i = 0; i < d2m.output_count; ++i)
+    if (!check_buffer(d2m.outputs[i]))
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "D2M output %zu names no buffer", i);
+  for (iree_host_size_t i = 0; i < d2m.program_count; ++i) {
+    const auto &program = d2m.programs[i];
+    for (iree_host_size_t j = 0; j < program.arg_count; ++j)
+      if (!check_buffer(program.args[j]))
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "D2M program %zu arg %zu names no buffer", i,
+                                j);
+    for (iree_host_size_t j = 0; j < program.cb_count; ++j)
+      if (!check_buffer(program.cb_buffers[j]))
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "D2M program %zu CB %zu names no buffer", i,
+                                j);
+    if (program.kernel_count == 0)
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "D2M program %zu has no kernels", i);
+  }
+  for (iree_host_size_t i = 0; i < d2m.command_count; ++i) {
+    const auto &command = d2m.commands[i];
+    if (command.type > TT_IREE_TTEX_D2M_COMMAND_FINISH)
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "D2M command %zu has unknown type %u", i,
+                              command.type);
+    if (command.type == TT_IREE_TTEX_D2M_COMMAND_ENQUEUE_PROGRAM
+            ? command.program >= d2m.program_count
+            : command.type != TT_IREE_TTEX_D2M_COMMAND_FINISH &&
+                  !check_buffer(command.dst))
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "D2M command %zu references an unknown "
+                              "program or buffer",
+                              i);
+  }
+  return iree_ok_status();
+}
+
+static ns(D2MProgramListDef_ref_t) tt_iree_build_d2m_program_list(
+    flatcc_builder_t *builder, const tt_iree_ttex_d2m_program_list_desc_t &d2m) {
+  std::vector<ns(D2MBufferDef_ref_t)> buffers(d2m.buffer_count);
+  for (iree_host_size_t i = 0; i < d2m.buffer_count; ++i) {
+    buffers[i] = tt_iree_build_d2m_buffer(builder, d2m.buffers[i]);
+    if (!buffers[i])
+      return 0;
+  }
+  std::vector<ns(D2MProgramDef_ref_t)> programs(d2m.program_count);
+  for (iree_host_size_t i = 0; i < d2m.program_count; ++i) {
+    const auto &program = d2m.programs[i];
+    std::vector<ns(D2MKernelDef_ref_t)> kernels(program.kernel_count);
+    for (iree_host_size_t j = 0; j < program.kernel_count; ++j) {
+      kernels[j] = tt_iree_build_d2m_kernel(builder, program.kernels[j]);
+      if (!kernels[j])
+        return 0;
+    }
+    auto args =
+        flatbuffers_uint32_vec_create(builder, program.args, program.arg_count);
+    auto ports = flatbuffers_uint32_vec_create(builder, program.cb_ports,
+                                               program.cb_count);
+    auto cb_buffers = flatbuffers_uint32_vec_create(builder, program.cb_buffers,
+                                                    program.cb_count);
+    auto kernel_vec =
+        ns(D2MKernelDef_vec_create)(builder, kernels.data(), kernels.size());
+    programs[i] =
+        ns(D2MProgramDef_create(builder, args, ports, cb_buffers, kernel_vec));
+    if (!programs[i])
+      return 0;
+  }
+  std::vector<ns(D2MCommand_t)> commands(d2m.command_count);
+  for (iree_host_size_t i = 0; i < d2m.command_count; ++i) {
+    commands[i].type = d2m.commands[i].type;
+    commands[i].src = d2m.commands[i].src;
+    commands[i].dst = d2m.commands[i].dst;
+    commands[i].program = d2m.commands[i].program;
+  }
+  auto buffer_vec =
+      ns(D2MBufferDef_vec_create)(builder, buffers.data(), buffers.size());
+  auto inputs = flatbuffers_uint32_vec_create(builder, d2m.inputs, d2m.input_count);
+  auto outputs =
+      flatbuffers_uint32_vec_create(builder, d2m.outputs, d2m.output_count);
+  auto input_bindings = tt_iree_build_d2m_binding_refs(builder, d2m.input_count,
+                                                       d2m.input_bindings);
+  auto output_bindings = tt_iree_build_d2m_binding_refs(
+      builder, d2m.output_count, d2m.output_bindings);
+  auto program_vec =
+      ns(D2MProgramDef_vec_create)(builder, programs.data(), programs.size());
+  auto command_vec =
+      ns(D2MCommand_vec_create)(builder, commands.data(), commands.size());
+  return ns(D2MProgramListDef_create(builder, buffer_vec, inputs, outputs,
+                                     input_bindings, output_bindings,
+                                     program_vec, command_vec));
+}
+
 iree_status_t tt_iree_build_ttex_executable_def(
     iree_allocator_t allocator, iree_host_size_t entry_point_count,
     const tt_iree_ttex_entry_point_desc_t *entry_points,
@@ -177,6 +426,22 @@ iree_status_t tt_iree_build_ttex_executable_def_with_version(
             &ep.bf16_native, ep.builtin_program, ep.binding_count,
             ep.constant_count));
       }
+    }
+    const bool is_d2m =
+        ep.dispatch_kind == TT_IREE_TTEX_DISPATCH_KIND_D2M_PROGRAM_LIST;
+    if (is_d2m != (version == TT_IREE_TTEX_VERSION_23)) {
+      return iree_make_status(
+          IREE_STATUS_INVALID_ARGUMENT,
+          "TTEX v23 holds only D2M program lists, and D2M program lists "
+          "require v23");
+    }
+    if (is_d2m != (ep.d2m != nullptr)) {
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "D2M program lists belong to D2M_PROGRAM_LIST "
+                              "entries only");
+    }
+    if (ep.d2m) {
+      IREE_RETURN_IF_ERROR(tt_iree_validate_d2m_program_list(*ep.d2m));
     }
     if ((ep.spatial_plan != nullptr) != (version == TT_IREE_TTEX_VERSION_19)) {
       return iree_make_status(
@@ -226,12 +491,21 @@ iree_status_t tt_iree_build_ttex_executable_def_with_version(
   std::vector<ns(TTMetalKernelBundleDef_ref_t)> aot_bundle_refs(
       entry_point_count, 0);
   std::vector<ns(SpatialPlanDef_ref_t)> spatial_plan_refs(entry_point_count, 0);
+  std::vector<ns(D2MProgramListDef_ref_t)> d2m_refs(entry_point_count, 0);
   // Views borrow the caller's immutable payloads only during this build. Hash
   // collisions are resolved by full byte equality, never by hash alone.
   std::unordered_map<std::string_view, flatbuffers_uint8_vec_ref_t>
       artifact_data_refs;
   for (iree_host_size_t i = 0; i < entry_point_count; ++i) {
     const tt_iree_ttex_entry_point_desc_t *ep = &entry_points[i];
+    if (ep->d2m) {
+      d2m_refs[i] = tt_iree_build_d2m_program_list(&builder, *ep->d2m);
+      if (!d2m_refs[i]) {
+        flatcc_builder_clear(&builder);
+        return iree_make_status(IREE_STATUS_INTERNAL,
+                                "failed to build D2M program list");
+      }
+    }
     if (ep->spatial_plan) {
       spatial_plan_refs[i] =
           tt_iree_build_spatial_plan(&builder, *ep->spatial_plan);
@@ -871,6 +1145,8 @@ iree_status_t tt_iree_build_ttex_executable_def_with_version(
     ns(EntryPointDef_dispatch_kind_add(&builder, ep->dispatch_kind));
     if (spatial_plan_refs[i])
       ns(EntryPointDef_spatial_plan_add(&builder, spatial_plan_refs[i]));
+    if (d2m_refs[i])
+      ns(EntryPointDef_d2m_add(&builder, d2m_refs[i]));
     if (bf16_ref)
       ns(EntryPointDef_bf16_native_add(&builder, bf16_ref));
     if (matmul_like_refs[i]) {

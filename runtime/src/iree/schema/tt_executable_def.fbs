@@ -66,6 +66,9 @@ enum BuiltinProgram : uint32 {
   // v18: BF16 operands, HiFi4 Tensix contraction, FP32 Dst/output CB,
   // generated device-RISC-V epilogue preserving explicit IR BF16 casts.
   BF16_NATIVE_TENSIX = 12,
+  // v23: a program list compiled by the vendored tt-mlir D2M compiler
+  // (EntryPointDef.d2m).
+  D2M = 13,
 }
 
 enum DispatchKind : uint8 {
@@ -78,6 +81,8 @@ enum DispatchKind : uint8 {
   SCALAR_DIV = 6,
   LINEAR = 7,
   BF16_NATIVE = 8,
+  // v23: EntryPointDef.d2m.
+  D2M_PROGRAM_LIST = 9,
 }
 
 enum TensorElementType : uint8 {
@@ -308,6 +313,190 @@ table LinearDef {
 }
 
 // ---------------------------------------------------------------------------
+// D2M program list (v23)
+// ---------------------------------------------------------------------------
+// One dispatch compiled by the vendored tt-mlir D2M compiler
+// (third_party/tt-mlir-d2m). The tables mirror the command list of tt-mlir's
+// TTMetal flatbuffer (tt-mlir include/ttmlir/Target/TTMetal/*.fbs) for one
+// function: the runtime executes `commands` in order on one command queue.
+//
+// Differences from tt-mlir's runtime contract:
+// - DRAM buffers are allocated by the runtime; `address` is the compiler's
+//   placement and is only used for L1 buffers. Kernel buffer-address arguments
+//   resolve to the buffers' actual addresses.
+// - The function's inputs/outputs are host staging buffers bound to HAL
+//   bindings (`input_bindings`/`output_bindings`); the runtime copies between
+//   them and the bindings.
+
+enum D2MBufferKind : uint8 {
+  HOST = 0,
+  DRAM = 1,
+  L1 = 2,
+}
+
+// Values of tt-mlir's ::tt::target::DataType (Target/Common/types.fbs).
+enum D2MDataType : uint8 {
+  FLOAT32 = 0,
+  FLOAT16 = 1,
+  BFLOAT16 = 2,
+  BFP_FLOAT8 = 3,
+  BFP_BFLOAT8 = 4,
+  BFP_FLOAT4 = 5,
+  BFP_BFLOAT4 = 6,
+  BFP_FLOAT2 = 7,
+  BFP_BFLOAT2 = 8,
+  UINT32 = 9,
+  UINT16 = 10,
+  UINT8 = 11,
+  INT32 = 12,
+  FLOAT64 = 13,
+  INT64 = 14,
+  UINT64 = 15,
+  INT16 = 16,
+  INT8 = 17,
+  BOOL = 18,
+}
+
+// A logical core range: offset (y, x) and size (y, x), as tt-mlir Dim2dRange.
+struct D2MCoreRange {
+  y:int32;
+  x:int32;
+  size_y:int32;
+  size_x:int32;
+}
+
+// tt-mlir ShardedBufferConfig + ShardSpecBuffer + BufferDistributionSpec.
+table D2MShardedBufferConfig {
+  size:uint64;
+  page_size:uint64;
+  shard_core_ranges:[D2MCoreRange];
+  shard_shape:[int32];              // (y, x) in elements
+  page_shape:[int32];               // (y, x) in elements
+  tensor_shape_in_pages:[int32];    // (y, x)
+  dist_tensor_shape_in_pages:[uint32];
+  dist_shard_shape_in_pages:[uint32];
+  dist_cores:[int32];               // (y, x) pairs, logical worker or DRAM bank
+}
+
+table D2MInterleavedBufferConfig {
+  size:uint64;
+  page_size:uint64;
+}
+
+table D2MCircularBufferConfig {
+  core_ranges:[D2MCoreRange];
+  total_size:uint64;
+  page_size:uint64;
+  num_buffers:uint64;
+}
+
+table D2MBufferDef {
+  kind:D2MBufferKind = HOST;
+  // Compiler placement. Used as-is for L1; DRAM buffers are allocated.
+  address:uint64 = 0;
+  data_type:D2MDataType = FLOAT32;
+  // Host buffers: logical shape and element strides of the staging layout.
+  shape:[int64];
+  host_strides:[int64];
+  host_volume:uint64 = 0;
+  element_size:uint32 = 0;
+  // Device buffers: exactly one of sharded/interleaved.
+  sharded:D2MShardedBufferConfig;
+  interleaved:D2MInterleavedBufferConfig;
+  // L1 buffers that back circular buffers.
+  circular_buffer:D2MCircularBufferConfig;
+}
+
+enum D2MKernelArgType : uint8 {
+  CB_PORT = 0,
+  BUFFER_ADDRESS = 1,
+  LOCAL_SEMAPHORE = 2,
+  NAMED_ARGUMENT = 3,
+  GLOBAL_SEMAPHORE = 4,
+  SCALAR = 5,
+  TENSOR_ACCESSOR_ARGS = 6,
+}
+
+// operand_index indexes D2MProgramDef.cb_ports (CB_PORT) or .args (others).
+struct D2MKernelArg {
+  type:D2MKernelArgType;
+  operand_index:uint32;
+}
+
+enum D2MKernelType : uint8 {
+  DATA_MOVEMENT = 0,
+  COMPUTE = 1,
+}
+
+table D2MKernelDef {
+  symbol:string;
+  // C++ source from tt-mlir's TTKernel to C++ translation.
+  source:string;
+  type:D2MKernelType = DATA_MOVEMENT;
+  core_ranges:[D2MCoreRange];
+  // DATA_MOVEMENT: DataMovementProcessor::RISCV_<dm_processor>, NOC index.
+  dm_processor:uint8 = 0;
+  noc_index:uint8 = 0;
+  // COMPUTE: tt::tt_metal::MathFidelity value and ComputeConfig flags.
+  math_fidelity:uint8 = 0;
+  fp32_dest_acc_en:bool = false;
+  dst_full_sync_en:bool = false;
+  math_approx_mode:bool = false;
+  // UnpackToDestMode per CB index (0 = Default, 1 = UnpackToDestFp32).
+  unpack_to_dest_mode:[uint8];
+  ct_args:[D2MKernelArg];
+  common_rt_args:[D2MKernelArg];
+  rt_args:[D2MKernelArg];
+}
+
+table D2MProgramDef {
+  // Buffer indices (D2MProgramListDef.buffers) of the enqueue_program args.
+  args:[uint32];
+  // CB port and backing buffer index for each circular buffer.
+  cb_ports:[uint32];
+  cb_buffers:[uint32];
+  kernels:[D2MKernelDef];
+}
+
+enum D2MCommandType : uint8 {
+  HOST_ALLOC = 0,         // dst: host buffer
+  CREATE_BUFFER = 1,      // dst: device buffer
+  DEALLOCATE_BUFFER = 2,  // dst: device buffer
+  WRITE_BUFFER = 3,       // src: host buffer, dst: device buffer
+  READ_BUFFER = 4,        // src: device buffer, dst: host buffer
+  HOST_COPY = 5,          // src, dst: host buffers (strided copy)
+  ENQUEUE_PROGRAM = 6,    // program
+  FINISH = 7,
+}
+
+struct D2MCommand {
+  type:D2MCommandType;
+  src:uint32;
+  dst:uint32;
+  program:uint32;
+}
+
+// A dispatch input or output: bytes [byte_offset, byte_offset + byte_length)
+// of HAL binding `binding`, row-major.
+struct D2MBindingRef {
+  binding:uint32;
+  byte_offset:uint64;
+  byte_length:uint64;
+}
+
+table D2MProgramListDef {
+  buffers:[D2MBufferDef];
+  // Host buffers holding the function's inputs and results, in order, and the
+  // HAL bindings they are copied from / to.
+  inputs:[uint32];
+  outputs:[uint32];
+  input_bindings:[D2MBindingRef];
+  output_bindings:[D2MBindingRef];
+  programs:[D2MProgramDef];
+  commands:[D2MCommand];
+}
+
+// ---------------------------------------------------------------------------
 // EntryPointDef: one per HAL export (dispatch function)
 // ---------------------------------------------------------------------------
 // Fields map directly to iree_hal_executable_export_info_t so the runtime
@@ -449,6 +638,9 @@ table EntryPointDef {
 
   // Append-only v19 execution contract; valid only on v19 payloads, not v20.
   spatial_plan:SpatialPlanDef;
+
+  // v23: program list of a D2M dispatch (dispatch_kind D2M_PROGRAM_LIST).
+  d2m:D2MProgramListDef;
 
   // --- Phase C extension point (TTNN high-level op) ---
   // ttnn_op:TTNNOpDesc;  // op_type + input/output tensor descs + attrs
