@@ -5,6 +5,9 @@
 #include "TenstorrentPreprocessingPass.h"
 #include "TenstorrentEncoding.h"
 #include "TenstorrentNativeKernels.h"
+#ifdef TT_IREE_ENABLE_D2M
+#include "TenstorrentD2M.h"
+#endif
 #ifdef TT_IREE_ENABLE_AOT
 #include "TenstorrentAOTCompiler.h"
 #endif
@@ -2093,10 +2096,16 @@ public:
       MaterializeMatmulWorkgroupCountPass)
 
   MaterializeMatmulWorkgroupCountPass() = default;
-  explicit MaterializeMatmulWorkgroupCountPass(StringRef fallbackDeviceId)
-      : fallbackDeviceId_(fallbackDeviceId.str()) {}
+  explicit MaterializeMatmulWorkgroupCountPass(StringRef fallbackDeviceId,
+                                               bool allDispatchesUseD2M = false)
+      : fallbackDeviceId_(fallbackDeviceId.str()),
+        allDispatchesUseD2M_(allDispatchesUseD2M) {}
 
   void runOnOperation() override {
+    // D2M owns the core grid of its programs; D2M dispatches keep IREE's
+    // default 1x1x1 workgroup count.
+    if (allDispatchesUseD2M_)
+      return;
     auto variantOp = getOperation();
     ModuleOp innerModuleOp = variantOp.getInnerModule();
     auto targetArch =
@@ -2270,6 +2279,7 @@ public:
 
 private:
   std::string fallbackDeviceId_ = "p100a";
+  bool allDispatchesUseD2M_ = false;
 };
 
 } // namespace
@@ -2339,7 +2349,8 @@ void TenstorrentTargetBackend::buildTranslationPassPipeline(
     passManager.nest<ModuleOp>().addNestedPass<func::FuncOp>(
         createMaterializeDeviceEncodingPass());
   passManager.addPass(
-      std::make_unique<MaterializeMatmulWorkgroupCountPass>(options_.deviceId));
+      std::make_unique<MaterializeMatmulWorkgroupCountPass>(
+      options_.deviceId, options_.d2mMode == "all"));
   // Lower dispatch.workgroup_count_from_slice to concrete workgroup counts.
   // IREE v3.11 split hint resolution out of ReconcileTranslationInfo.
   passManager.addPass(createReconcileTranslationInfoPass());
@@ -2420,8 +2431,36 @@ LogicalResult TenstorrentTargetBackend::serializeExecutable(
       return exportOp.emitError("missing inner function for executable export");
     }
 
-    FailureOr<BuiltinSelection> builtinSelection = inferBuiltinProgram(
-        funcOp, options_.nativeBF16UseTensix, options_.nativeBF16ReuseOutputTiles);
+    // D2M: every dispatch ("all"), or the ones no builtin matches
+    // ("fallback").
+    const bool d2mAll = options_.d2mMode == "all";
+    FailureOr<BuiltinSelection> builtinSelection = failure();
+    if (!d2mAll) {
+      builtinSelection = inferBuiltinProgram(funcOp, options_.nativeBF16UseTensix,
+                                             options_.nativeBF16ReuseOutputTiles);
+    }
+    if (d2mAll ||
+        (failed(builtinSelection) && options_.d2mMode == "fallback")) {
+#ifdef TT_IREE_ENABLE_D2M
+      tenstorrent::D2MCompileOptions d2mOptions;
+      d2mOptions.deviceId = options_.deviceId;
+      d2mOptions.pipelineOptions = options_.d2mPipelineOptions;
+      d2mOptions.systemDescPath = options_.d2mSystemDesc;
+      d2mOptions.dumpDir = options_.d2mDumpDir;
+      FailureOr<tenstorrent::D2MDispatch> d2mDispatch =
+          tenstorrent::compileDispatchWithD2M(funcOp, exportOp.getName(),
+                                              d2mOptions);
+      if (failed(d2mDispatch)) {
+        return failure();
+      }
+      return exportOp.emitError(
+          "D2M: serializing D2M program lists into TTEX is not implemented "
+          "yet");
+#else
+      return exportOp.emitError(
+          "--iree-tenstorrent-d2m requires a build with TT_IREE_BUILD_D2M=ON");
+#endif
+    }
     if (failed(builtinSelection)) {
       linalg::MatmulOp supportedMatmulOp;
       int supportedMatmulCount = 0;

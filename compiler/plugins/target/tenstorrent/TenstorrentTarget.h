@@ -28,6 +28,12 @@ struct TenstorrentTargetOptions {
   bool nativeBF16UseTensix = false; // v18 HiFi4 contraction, IR epilogue
   bool nativeBF16ReuseOutputTiles = false; // opt-in two-output operand reuse
   bool bf16TileLayout = false; // opt-in face-tiled BF16 matmul data tiling
+  // Dispatches compiled by the vendored tt-mlir D2M compiler:
+  // "off", "fallback" (dispatches no builtin matches) or "all".
+  std::string d2mMode = "off";
+  std::string d2mPipelineOptions;  // ttir-to-ttmetal-pipeline options
+  std::string d2mSystemDesc;       // file with a #ttcore.system_desc; "" = built-in
+  std::string d2mDumpDir;          // dump adapted input, TTMetal IR, kernels
 };
 
 //===----------------------------------------------------------------------===//

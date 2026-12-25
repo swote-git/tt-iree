@@ -61,6 +61,25 @@ struct TenstorrentOptions {
         llvm::cl::cat(category),
         llvm::cl::desc("Use experimental v16 INT8-digit Tensix math instead "
                        "of the v15 device FP32 correctness path"));
+    binder.opt<std::string>(
+        "iree-tenstorrent-d2m", d2mMode, llvm::cl::cat(category),
+        llvm::cl::desc("Compile dispatches with the vendored tt-mlir D2M "
+                       "compiler: 'off', 'fallback' (dispatches that match "
+                       "no builtin) or 'all'"));
+    binder.opt<std::string>(
+        "iree-tenstorrent-d2m-pipeline-options", d2mPipelineOptions,
+        llvm::cl::cat(category),
+        llvm::cl::desc("Options of tt-mlir's ttir-to-ttmetal-pipeline used "
+                       "for D2M dispatches"));
+    binder.opt<std::string>(
+        "iree-tenstorrent-d2m-system-desc", d2mSystemDesc,
+        llvm::cl::cat(category),
+        llvm::cl::desc("File holding a #ttcore.system_desc attribute for D2M; "
+                       "empty selects the built-in P100A descriptor"));
+    binder.opt<std::string>(
+        "iree-tenstorrent-d2m-dump-dir", d2mDumpDir, llvm::cl::cat(category),
+        llvm::cl::desc("Dump the D2M input, TTMetal IR and kernel C++ of each "
+                       "D2M dispatch into this directory"));
   }
 
   std::string deviceId = "p100a";
@@ -69,6 +88,12 @@ struct TenstorrentOptions {
   bool nativeBF16UseTensix = true;
   bool nativeBF16ReuseOutputTiles = false;
   bool bf16TileLayout = false;
+  std::string d2mMode = "off";
+  std::string d2mPipelineOptions =
+      "set-math-fidelity=HiFi4 default-input-memspace=dram "
+      "default-output-memspace=dram";
+  std::string d2mSystemDesc;
+  std::string d2mDumpDir;
 };
 
 //===----------------------------------------------------------------------===//
@@ -100,6 +125,10 @@ struct TenstorrentSession
       opts.nativeBF16UseTensix = options.nativeBF16UseTensix;
       opts.nativeBF16ReuseOutputTiles = options.nativeBF16ReuseOutputTiles;
       opts.bf16TileLayout = options.bf16TileLayout;
+      opts.d2mMode = options.d2mMode;
+      opts.d2mPipelineOptions = options.d2mPipelineOptions;
+      opts.d2mSystemDesc = options.d2mSystemDesc;
+      opts.d2mDumpDir = options.d2mDumpDir;
       return std::make_shared<IREE::HAL::TenstorrentTargetDevice>(opts);
     });
   }
@@ -114,6 +143,10 @@ struct TenstorrentSession
       opts.nativeBF16UseTensix = options.nativeBF16UseTensix;
       opts.nativeBF16ReuseOutputTiles = options.nativeBF16ReuseOutputTiles;
       opts.bf16TileLayout = options.bf16TileLayout;
+      opts.d2mMode = options.d2mMode;
+      opts.d2mPipelineOptions = options.d2mPipelineOptions;
+      opts.d2mSystemDesc = options.d2mSystemDesc;
+      opts.d2mDumpDir = options.d2mDumpDir;
       return std::make_shared<IREE::HAL::TenstorrentTargetBackend>(opts);
     });
   }
