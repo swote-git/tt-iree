@@ -45,8 +45,12 @@ struct D2MCompileOptions {
 // A HAL binding of the dispatch as seen by D2M.
 struct D2MBindingRef {
   unsigned binding = 0;
-  // Static byte offset of the subspan into the binding.
+  // Static byte offset into the binding: the subspan offset plus the offset of
+  // the loaded or stored slice.
   int64_t byteOffset = 0;
+  // Push-constant ordinal + 1 whose value is added to byteOffset (a dynamic
+  // subspan offset); 0 for none.
+  uint16_t byteOffsetConstant = 0;
   // Bytes of the tensor in row-major order.
   int64_t byteLength = 0;
 };

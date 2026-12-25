@@ -876,8 +876,12 @@ void buildD2MDispatchDesc(const D2MDispatch &dispatch, D2MDispatchDesc &out) {
   auto toBindingRefs = [](const std::vector<D2MBindingRef> &refs,
                           std::vector<tt_iree_ttex_d2m_binding_ref_t> &out) {
     for (const D2MBindingRef &ref : refs) {
-      out.push_back({ref.binding, static_cast<uint64_t>(ref.byteOffset),
-                     static_cast<uint64_t>(ref.byteLength)});
+      tt_iree_ttex_d2m_binding_ref_t value = {};
+      value.binding = ref.binding;
+      value.byte_offset_constant = ref.byteOffsetConstant;
+      value.byte_offset = static_cast<uint64_t>(ref.byteOffset);
+      value.byte_length = static_cast<uint64_t>(ref.byteLength);
+      out.push_back(value);
     }
   };
   toBindingRefs(dispatch.inputBindings, out.inputBindings);

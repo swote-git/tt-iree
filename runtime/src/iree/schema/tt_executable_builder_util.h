@@ -460,6 +460,8 @@ typedef struct tt_iree_ttex_d2m_command_t {
 
 typedef struct tt_iree_ttex_d2m_binding_ref_t {
   uint32_t binding;
+  // Push-constant ordinal + 1 added to byte_offset; 0 for none.
+  uint16_t byte_offset_constant;
   uint64_t byte_offset;
   uint64_t byte_length;
 } tt_iree_ttex_d2m_binding_ref_t;

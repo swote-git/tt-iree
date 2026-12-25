@@ -4,10 +4,12 @@
 #include "TenstorrentD2M.h"
 
 #include <fstream>
+#include <limits>
 #include <optional>
 
 #include "iree/compiler/Dialect/HAL/IR/HALOps.h"
 #include "iree/compiler/Dialect/TensorExt/IR/TensorExtOps.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
@@ -34,6 +36,7 @@
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Tensor/Transforms/BufferizableOpInterfaceImpl.h"
 #include "mlir/Dialect/Tensor/Transforms/SubsetInsertionOpInterfaceImpl.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Dialect/Vector/Transforms/BufferizableOpInterfaceImpl.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -74,23 +77,97 @@ static bool isIREEOrHALOp(Operation *op) {
   return ns == "hal" || ns.starts_with("iree");
 }
 
+// Follows a subspan byte offset back to a constant or to a push constant
+// (hal.interface.constant.load, through index casts and util.assume.int).
+// `offsetOps` collects the non-constant ops on the way: they only compute
+// binding offsets and stay out of the D2M module.
+static LogicalResult traceByteOffset(Value value, D2MBindingRef &ref,
+                                     llvm::SetVector<Operation *> &offsetOps) {
+  for (unsigned depth = 0; depth < 8; ++depth) {
+    APInt constant;
+    if (matchPattern(value, m_ConstantInt(&constant))) {
+      if (constant.isNegative()) {
+        return failure();
+      }
+      ref.byteOffset += constant.getSExtValue();
+      return success();
+    }
+    Operation *def = value.getDefiningOp();
+    if (!def) {
+      return failure();
+    }
+    if (auto load = dyn_cast<IREE::HAL::InterfaceConstantLoadOp>(def)) {
+      uint64_t ordinal = load.getOrdinal().getZExtValue();
+      if (ordinal + 1 >= std::numeric_limits<uint16_t>::max()) {
+        return failure();
+      }
+      offsetOps.insert(def);
+      ref.byteOffsetConstant = static_cast<uint16_t>(ordinal + 1);
+      return success();
+    }
+    if (def->getName().getStringRef() == "util.assume.int") {
+      offsetOps.insert(def);
+      value = def->getOperand(cast<OpResult>(value).getResultNumber());
+      continue;
+    }
+    if (isa<arith::IndexCastUIOp, arith::IndexCastOp>(def)) {
+      offsetOps.insert(def);
+      value = def->getOperand(0);
+      continue;
+    }
+    return failure();
+  }
+  return failure();
+}
+
+// Element offset of a static unit-stride slice of a row-major `shape` that is
+// one contiguous range: the dims before the first non-unit slice dim are
+// unit, and the dims after it are whole.
+static FailureOr<int64_t> contiguousSliceOffset(ArrayRef<int64_t> shape,
+                                                ArrayRef<OpFoldResult> offsets,
+                                                ArrayRef<OpFoldResult> sizes,
+                                                ArrayRef<OpFoldResult> strides) {
+  const size_t rank = shape.size();
+  if (offsets.size() != rank || sizes.size() != rank ||
+      strides.size() != rank || ShapedType::isDynamicShape(shape)) {
+    return failure();
+  }
+  SmallVector<int64_t> offset(rank), size(rank);
+  for (size_t d = 0; d < rank; ++d) {
+    std::optional<int64_t> o = getConstantIntValue(offsets[d]);
+    std::optional<int64_t> n = getConstantIntValue(sizes[d]);
+    std::optional<int64_t> st = getConstantIntValue(strides[d]);
+    if (!o || !n || !st || *st != 1 || *o < 0 || *o + *n > shape[d]) {
+      return failure();
+    }
+    offset[d] = *o;
+    size[d] = *n;
+  }
+  size_t first = 0;
+  while (first + 1 < rank && size[first] == 1) {
+    ++first;
+  }
+  for (size_t d = first + 1; d < rank; ++d) {
+    if (offset[d] != 0 || size[d] != shape[d]) {
+      return failure();
+    }
+  }
+  int64_t linear = 0;
+  for (size_t d = 0; d < rank; ++d) {
+    linear = linear * shape[d] + offset[d];
+  }
+  return linear;
+}
+
 static FailureOr<D2MBindingRef>
-bindingRefFor(Operation *user, Value dispatchTensor, RankedTensorType type) {
+bindingRefFor(Operation *user, Value dispatchTensor, RankedTensorType type,
+              ArrayRef<int64_t> sourceShape, ArrayRef<OpFoldResult> offsets,
+              ArrayRef<OpFoldResult> sizes, ArrayRef<OpFoldResult> strides,
+              llvm::SetVector<Operation *> &offsetOps) {
   auto subspan =
       dispatchTensor.getDefiningOp<IREE::HAL::InterfaceBindingSubspanOp>();
   if (!subspan) {
     return user->emitError("D2M: dispatch tensor is not a binding subspan");
-  }
-  D2MBindingRef ref;
-  ref.binding = subspan.getBinding().getZExtValue();
-  if (Value offset = subspan.getByteOffset()) {
-    APInt value;
-    if (!matchPattern(offset, m_ConstantInt(&value))) {
-      return user->emitError(
-          "D2M: binding offset must be a constant (push-constant offsets "
-          "are not supported)");
-    }
-    ref.byteOffset = value.getSExtValue();
   }
   if (!type.hasStaticShape()) {
     return user->emitError("D2M: dynamic shapes are not supported");
@@ -99,8 +176,131 @@ bindingRefFor(Operation *user, Value dispatchTensor, RankedTensorType type) {
   if (bits % 8 != 0) {
     return user->emitError("D2M: sub-byte element types are not supported");
   }
+  D2MBindingRef ref;
+  ref.binding = subspan.getBinding().getZExtValue();
+  if (Value offset = subspan.getByteOffset()) {
+    if (failed(traceByteOffset(offset, ref, offsetOps))) {
+      return user->emitError("D2M: binding offset must be a constant or a "
+                             "push constant");
+    }
+  }
+  FailureOr<int64_t> sliceOffset =
+      contiguousSliceOffset(sourceShape, offsets, sizes, strides);
+  if (failed(sliceOffset)) {
+    return user->emitError(
+        "D2M: only static contiguous slices of a binding are supported");
+  }
+  ref.byteOffset += *sliceOffset * (bits / 8);
   ref.byteLength = type.getNumElements() * (bits / 8);
   return ref;
+}
+
+// Pure elementwise dispatches reach the target flattened to rank 1, which D2M
+// lays out as a single tile row and cannot fit in L1. When every tensor of
+// @main is rank 1 with the same static size and only identity-mapped parallel
+// linalg.generic ops and tensor.empty touch them, retype them all to a
+// tile-aligned 2D shape (the bytes are the same row-major data).
+static void expandRank1Elementwise(func::FuncOp mainFunc) {
+  int64_t numElements = -1;
+  bool supported = true;
+  auto checkType = [&](Type type) {
+    auto tensor = dyn_cast<RankedTensorType>(type);
+    if (!tensor) {
+      return;
+    }
+    if (tensor.getRank() != 1 || !tensor.hasStaticShape() ||
+        (numElements >= 0 && tensor.getNumElements() != numElements)) {
+      supported = false;
+      return;
+    }
+    numElements = tensor.getNumElements();
+  };
+  for (Type type : mainFunc.getArgumentTypes()) {
+    checkType(type);
+  }
+  mainFunc.walk([&](Operation *op) {
+    if (op == mainFunc.getOperation()) {
+      return;
+    }
+    bool touchesTensors = llvm::any_of(op->getOperandTypes(),
+                                       llvm::IsaPred<RankedTensorType>) ||
+                          llvm::any_of(op->getResultTypes(),
+                                       llvm::IsaPred<RankedTensorType>);
+    if (!touchesTensors) {
+      if (isa<linalg::IndexOp>(op)) {
+        supported = false;
+      }
+      return;
+    }
+    if (auto generic = dyn_cast<linalg::GenericOp>(op)) {
+      if (generic.getNumReductionLoops() != 0 ||
+          !llvm::all_of(generic.getIndexingMapsArray(),
+                        [](AffineMap map) { return map.isIdentity(); })) {
+        supported = false;
+      }
+    } else if (!isa<tensor::EmptyOp, func::ReturnOp>(op)) {
+      supported = false;
+    }
+    for (Type type : op->getResultTypes()) {
+      checkType(type);
+    }
+  });
+  constexpr int64_t kTile = 32 * 32;
+  if (!supported || numElements <= 0 || numElements % kTile != 0) {
+    return;
+  }
+  // Split the tiles into rows x cols so the D2M grid selection (the largest
+  // divisor of each tile dimension within the worker grid) uses the most
+  // cores of the P100A 10x11 worker grid.
+  const int64_t tiles = numElements / kTile;
+  auto largestDivisorUpTo = [](int64_t n, int64_t bound) {
+    for (int64_t d = std::min(n, bound); d > 1; --d) {
+      if (n % d == 0) {
+        return d;
+      }
+    }
+    return int64_t{1};
+  };
+  int64_t bestRows = 1, bestScore = 0;
+  for (int64_t rows = 1; rows <= tiles; ++rows) {
+    if (tiles % rows != 0) {
+      continue;
+    }
+    int64_t score =
+        largestDivisorUpTo(rows, 10) * largestDivisorUpTo(tiles / rows, 11);
+    if (score > bestScore) {
+      bestScore = score;
+      bestRows = rows;
+    }
+  }
+  SmallVector<int64_t> shape2d = {bestRows * 32, numElements / (bestRows * 32)};
+  auto retype = [&](Value value) {
+    if (auto tensor = dyn_cast<RankedTensorType>(value.getType())) {
+      value.setType(RankedTensorType::get(shape2d, tensor.getElementType()));
+    }
+  };
+  MLIRContext *ctx = mainFunc.getContext();
+  for (BlockArgument arg : mainFunc.getArguments()) {
+    retype(arg);
+  }
+  mainFunc.walk([&](Operation *op) {
+    for (Value result : op->getResults()) {
+      retype(result);
+    }
+    if (auto generic = dyn_cast<linalg::GenericOp>(op)) {
+      AffineMap identity = AffineMap::getMultiDimIdentityMap(2, ctx);
+      SmallVector<Attribute> maps(generic.getNumDpsInputs() +
+                                      generic.getNumDpsInits(),
+                                  AffineMapAttr::get(identity));
+      generic.setIndexingMapsAttr(ArrayAttr::get(ctx, maps));
+      Attribute parallel = linalg::IteratorTypeAttr::get(
+          ctx, utils::IteratorType::parallel);
+      generic.setIteratorTypesAttr(ArrayAttr::get(ctx, {parallel, parallel}));
+    }
+  });
+  Block &entry = mainFunc.getBody().front();
+  mainFunc.setType(FunctionType::get(ctx, entry.getArgumentTypes(),
+                                     entry.getTerminator()->getOperandTypes()));
 }
 
 static FailureOr<AdaptedDispatch> adaptDispatch(func::FuncOp funcOp) {
@@ -114,44 +314,55 @@ static FailureOr<AdaptedDispatch> adaptDispatch(func::FuncOp funcOp) {
   SmallVector<Value> loads;
   SmallVector<Value> storedValues;
   SmallVector<Operation *> bodyOps;
+  llvm::SetVector<Operation *> offsetOps;
   for (Operation &op : block.without_terminator()) {
-    if (isa<IREE::HAL::InterfaceBindingSubspanOp>(op) ||
-        op.getName().getStringRef() == "iree_codegen.workgroup_count_hint") {
-      continue;
-    }
     if (auto load = dyn_cast<IREE::TensorExt::DispatchTensorLoadOp>(op)) {
-      if (!load.isLoadOfWholeSource()) {
-        return load.emitError(
-            "D2M: only loads of a whole binding are supported");
-      }
       auto type = cast<RankedTensorType>(load.getResult().getType());
-      FailureOr<D2MBindingRef> ref =
-          bindingRefFor(load, load.getSource(), type);
+      FailureOr<D2MBindingRef> ref = bindingRefFor(
+          load, load.getSource(), type, load.getSourceType().getShape(),
+          load.getMixedOffsets(), load.getMixedSizes(), load.getMixedStrides(),
+          offsetOps);
       if (failed(ref)) {
         return failure();
       }
       adapted.inputs.push_back(*ref);
       loads.push_back(load.getResult());
-      continue;
-    }
-    if (auto store = dyn_cast<IREE::TensorExt::DispatchTensorStoreOp>(op)) {
-      if (!store.isStoreToWholeTarget()) {
-        return store.emitError(
-            "D2M: only stores of a whole binding are supported");
-      }
+    } else if (auto store =
+                   dyn_cast<IREE::TensorExt::DispatchTensorStoreOp>(op)) {
       auto type = cast<RankedTensorType>(store.getValue().getType());
-      FailureOr<D2MBindingRef> ref =
-          bindingRefFor(store, store.getTarget(), type);
+      FailureOr<D2MBindingRef> ref = bindingRefFor(
+          store, store.getTarget(), type, store.getTargetType().getShape(),
+          store.getMixedOffsets(), store.getMixedSizes(),
+          store.getMixedStrides(), offsetOps);
       if (failed(ref)) {
         return failure();
       }
       adapted.outputs.push_back(*ref);
       storedValues.push_back(store.getValue());
+    }
+  }
+  // Ops that compute binding offsets must not feed anything else (push
+  // constants used as dynamic shapes are not supported).
+  for (Operation *op : offsetOps) {
+    for (Operation *user : op->getUsers()) {
+      if (!offsetOps.contains(user) &&
+          !isa<IREE::HAL::InterfaceBindingSubspanOp>(user)) {
+        return user->emitError("D2M: push constants are only supported as "
+                               "binding offsets");
+      }
+    }
+  }
+  for (Operation &op : block.without_terminator()) {
+    if (isa<IREE::HAL::InterfaceBindingSubspanOp,
+            IREE::TensorExt::DispatchTensorLoadOp,
+            IREE::TensorExt::DispatchTensorStoreOp>(op) ||
+        offsetOps.contains(&op) ||
+        op.getName().getStringRef() == "iree_codegen.workgroup_count_hint") {
       continue;
     }
     if (isa<IREE::HAL::InterfaceConstantLoadOp>(op)) {
       return op.emitError(
-          "D2M: push constants (dynamic shapes or offsets) are not supported");
+          "D2M: push constants are only supported as binding offsets");
     }
     WalkResult unsupported = op.walk([&](Operation *nested) {
       return isIREEOrHALOp(nested) ? WalkResult::interrupt()
@@ -195,6 +406,7 @@ static FailureOr<AdaptedDispatch> adaptDispatch(func::FuncOp funcOp) {
         return mapping.lookupOrDefault(v);
       }));
   builder.create<func::ReturnOp>(funcOp.getLoc(), results);
+  expandRank1Elementwise(mainFunc);
 
   llvm::raw_string_ostream os(adapted.moduleText);
   scratch->print(os);

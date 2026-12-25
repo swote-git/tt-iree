@@ -412,11 +412,26 @@ static iree_status_t iree_hal_tt_execute_d2m_program_list(
     iree_hal_buffer_ref_t ref = {};
     IREE_RETURN_IF_ERROR(iree_hal_tt_resolve_transfer_buffer_ref(
         binding_table, cmd.bindings[binding->binding], &ref));
-    if (binding->byte_offset > ref.length ||
-        binding->byte_length > ref.length - binding->byte_offset)
+    uint64_t byte_offset = binding->byte_offset;
+    if (binding->byte_offset_constant) {
+      const size_t constant_offset =
+          static_cast<size_t>(binding->byte_offset_constant - 1) *
+          sizeof(uint32_t);
+      if (constant_offset + sizeof(uint32_t) > cmd.constants_length)
+        return iree_make_status(
+            IREE_STATUS_OUT_OF_RANGE,
+            "D2M byte-offset constant ordinal %u exceeds %zu constant bytes",
+            binding->byte_offset_constant - 1, cmd.constants_length);
+      uint32_t dynamic_offset = 0;
+      std::memcpy(&dynamic_offset, cmd.constants + constant_offset,
+                  sizeof(dynamic_offset));
+      byte_offset += dynamic_offset;
+    }
+    if (byte_offset > ref.length ||
+        binding->byte_length > ref.length - byte_offset)
       return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
                               "D2M binding range exceeds the binding");
-    ref.offset += binding->byte_offset;
+    ref.offset += byte_offset;
     ref.length = binding->byte_length;
     *out_ref = ref;
     return iree_ok_status();

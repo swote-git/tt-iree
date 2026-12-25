@@ -477,9 +477,12 @@ struct D2MCommand {
 }
 
 // A dispatch input or output: bytes [byte_offset, byte_offset + byte_length)
-// of HAL binding `binding`, row-major.
+// of HAL binding `binding`, row-major. A nonzero byte_offset_constant adds
+// push constant `byte_offset_constant - 1` (u32 bytes) to byte_offset, as in
+// TensorDesc.
 struct D2MBindingRef {
   binding:uint32;
+  byte_offset_constant:uint16;
   byte_offset:uint64;
   byte_length:uint64;
 }

@@ -170,6 +170,7 @@ static ns(D2MBindingRef_vec_ref_t) tt_iree_build_d2m_binding_refs(
   std::vector<ns(D2MBindingRef_t)> values(count);
   for (iree_host_size_t i = 0; i < count; ++i) {
     values[i].binding = refs[i].binding;
+    values[i].byte_offset_constant = refs[i].byte_offset_constant;
     values[i].byte_offset = refs[i].byte_offset;
     values[i].byte_length = refs[i].byte_length;
   }
