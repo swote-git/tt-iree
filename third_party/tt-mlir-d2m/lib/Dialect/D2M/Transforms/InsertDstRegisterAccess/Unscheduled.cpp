@@ -41,6 +41,7 @@ using namespace detail;
 static DstAccessCollection
 collectDstAccesses(GenericOp gOp, Region &region,
                    Operation *outermostInnerComputeLoop, unsigned dstCapacity) {
+  splitSharedCBLoads(region);
   CopyInfoMap copyInfos;
   DstSliceAllocator dstAllocator(dstCapacity);
   DstIntermediatesMap dstIntermediates;

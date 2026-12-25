@@ -28,6 +28,11 @@ namespace mlir::tt::d2m {
 
 LogicalResult verifyInsertDstRegisterAccessPreconditions(ModuleOp moduleOp);
 
+// tt-iree: gives every compute op its own load of a CB tile that several
+// compute ops read, so each use is copied into its own DST slice. See the
+// definition.
+void splitSharedCBLoads(Region &region);
+
 // ---------------------------------------------------------------------------
 // Shared data structures
 // ---------------------------------------------------------------------------

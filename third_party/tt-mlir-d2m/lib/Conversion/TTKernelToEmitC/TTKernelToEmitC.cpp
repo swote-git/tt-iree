@@ -829,6 +829,14 @@ public:
       SmallVector<Attribute, 1> template_args;
       template_args.push_back(emitc::OpaqueAttr::get(op.getContext(), "true"));
       return ArrayAttr::get(op.getContext(), template_args);
+    } else if constexpr (std::is_same_v<SourceOp, ttkernel::GeluTileInitOp> ||
+                         std::is_same_v<SourceOp, ttkernel::GeluTileOp>) {
+      // tt-iree: gelu_tile defaults to fast_and_approx = true, a coarse
+      // approximation (rel-L2 ~2e-2 vs erf GELU in bf16). The op stands for
+      // erf GELU, so select the accurate path.
+      SmallVector<Attribute, 1> template_args;
+      template_args.push_back(emitc::OpaqueAttr::get(op.getContext(), "false"));
+      return ArrayAttr::get(op.getContext(), template_args);
     } else if constexpr (std::is_same_v<SourceOp,
                                         ttkernel::NocInlineDwWriteOp>) {
       SmallVector<Attribute, 1> template_args;

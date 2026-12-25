@@ -1256,7 +1256,7 @@ module {
 
     // CHECK-LABEL: func @gelu_tile_init
     func.func @gelu_tile_init() -> () attributes {ttkernel.thread = #ttkernel.thread<compute>} {
-      // CHECK: emitc.call_opaque "gelu_tile_init"()
+      // CHECK: emitc.call_opaque "gelu_tile_init"() {template_args = [#emitc.opaque<"false">]}
       "ttkernel.gelu_tile_init"() : () -> ()
       return
     }
@@ -1265,7 +1265,7 @@ module {
     func.func @gelu_tile() -> () attributes {ttkernel.thread = #ttkernel.thread<compute>} {
       // CHECK: %[[DST_INDEX:.*]] = "emitc.constant"
       %dst_index = arith.constant 3 : i32
-      // CHECK: emitc.call_opaque "gelu_tile"(%[[DST_INDEX]])
+      // CHECK: emitc.call_opaque "gelu_tile"(%[[DST_INDEX]]) {template_args = [#emitc.opaque<"false">]}
       "ttkernel.gelu_tile"(%dst_index) : (i32) -> ()
       return
     }

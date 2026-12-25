@@ -87,6 +87,72 @@ collectEnclosingAffineLoopsForDstAccess(Operation *op, Operation *linalgRoot) {
 } // namespace
 
 // ---------------------------------------------------------------------------
+// Shared CB loads (tt-iree)
+// ---------------------------------------------------------------------------
+
+// A CB load feeding several compute ops gets a single CB->DST copy, and the
+// DST slice of that copy is the one the first consumer writes its result to
+// when it runs in place (unary SFPU, tile+scalar) or over its first input
+// (SFPU binary). A later consumer then reads the overwritten tile: for
+// silu(x) * y = x * sigmoid(x) * y, x is negated in place for the sigmoid and
+// the final multiply reads 1 + exp(-x) instead of x. Cloning the load for each
+// consumer after the first gives every consumer its own copy; the tile is
+// still in the CB, so copying it again is safe.
+//
+// Loads of memrefs that the region also stores to (carried outputs and
+// accumulators) are left alone: their copies are guarded by the accumulation
+// analysis.
+void splitSharedCBLoads(Region &region) {
+  SmallVector<Value> storedMemRefs;
+  SmallVector<Operation *> loads;
+  region.walk([&](Operation *op) {
+    if (auto store = dyn_cast<affine::AffineStoreOp>(op)) {
+      storedMemRefs.push_back(store.getMemRef());
+    } else if (auto store = dyn_cast<memref::StoreOp>(op)) {
+      storedMemRefs.push_back(store.getMemRef());
+    } else if (isa<affine::AffineLoadOp, memref::LoadOp>(op)) {
+      loads.push_back(op);
+    }
+  });
+  for (Operation *load : loads) {
+    Value memref = isa<affine::AffineLoadOp>(load)
+                       ? cast<affine::AffineLoadOp>(load).getMemRef()
+                       : cast<memref::LoadOp>(load).getMemRef();
+    Value tile = load->getResult(0);
+    if (!isa<ttcore::TileType>(tile.getType()) ||
+        ttcore::getMemorySpace(memref) == ttcore::MemorySpace::RegisterDst ||
+        llvm::any_of(storedMemRefs, [&](Value stored) {
+          return detail::isSameLogicalMemRefRegion(stored, memref);
+        })) {
+      continue;
+    }
+    SmallVector<Operation *> users;
+    bool supported = true;
+    for (Operation *user : tile.getUsers()) {
+      if (!user->hasTrait<D2MGenericRegionComputeOpTrait>() ||
+          user->getBlock() != load->getBlock()) {
+        supported = false;
+        break;
+      }
+      if (!llvm::is_contained(users, user)) {
+        users.push_back(user);
+      }
+    }
+    if (!supported || users.size() < 2) {
+      continue;
+    }
+    llvm::sort(users,
+               [](Operation *a, Operation *b) { return a->isBeforeInBlock(b); });
+    OpBuilder builder(load->getContext());
+    for (Operation *user : llvm::drop_begin(users)) {
+      builder.setInsertionPoint(user);
+      Operation *clone = builder.clone(*load);
+      user->replaceUsesOfWith(tile, clone->getResult(0));
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Preconditions
 // ---------------------------------------------------------------------------
 

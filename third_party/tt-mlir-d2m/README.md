@@ -74,6 +74,12 @@ The git history of this directory is the authoritative list.
 - Dropped the `ttmlir-translate --ttmetal-to-flatbuffer` RUN line from 25 tests.
 - Added `test/ttmlir/Dialect/D2M/tt-iree/`.
 
+**Fixes (wrong results on the device)**
+- DST register access: a CB tile read by several compute ops is loaded once per consumer (`splitSharedCBLoads`). Before, an in-place
+  op overwrote the shared DST slice, and `silu(x) * y` returned `y`.
+- `gelu_tile_init<false>` / `gelu_tile<false>`: the tt-metal default `fast_and_approx = true` is a coarse approximation, and the op
+  stands for erf GELU.
+
 ## Verification (2026-12-25)
 
 - Lit: 531 tests, 511 pass, 20 unsupported (tt-mlir's own `UNSUPPORTED`).

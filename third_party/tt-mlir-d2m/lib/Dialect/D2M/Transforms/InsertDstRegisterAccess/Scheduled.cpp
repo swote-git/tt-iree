@@ -35,6 +35,7 @@ static DstAccessCollection
 collectDstAccessesScheduled(GenericOp op, Region &region,
                             Operation *outermostInnerComputeLoop,
                             unsigned dstCapacity) {
+  splitSharedCBLoads(region);
   CopyInfoMap copyInfos;
   DstSliceAllocator dstAllocator(dstCapacity);
   DstIntermediatesMap dstIntermediates;
