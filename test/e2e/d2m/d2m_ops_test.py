@@ -16,6 +16,9 @@ The cases cover the D2M boundary forms and fixes:
   push constants, and a multicast matmul with local semaphores.
 - odd_rows: a binding offset and rows that are not 64-byte aligned, for the
   device staging of inputs and results.
+- linear_t_relu: a transposed-B matmul wider than the grid has rows, and relu
+  as cmpf + select (adapter rewrites).
+- rmsnorm: math.fpowi in a reduction body (adapter rewrite).
 """
 
 import argparse
@@ -132,12 +135,34 @@ def case_odd_rows(rng):
     return [("6x50", a), ("3x50", b)], ref, 1e-2
 
 
+def case_linear_t_relu(rng):
+    m, n, k = 32, 352, 64
+    x = rng.uniform(m * k, 1.0)
+    w = rng.uniform(n * k, 1.0 / math.sqrt(k))
+    ref = [max(0.0, bf16(v)) for v in matmul(x, w, m, k, n, transpose_b=True)]
+    return [("32x64", x), ("352x64", w)], ref, 1e-2
+
+
+def case_rmsnorm(rng):
+    rows, cols = 32, 64
+    x = rng.uniform(rows * cols, 2.0)
+    g = rng.uniform(cols, 1.0)
+    ref = []
+    for r in range(rows):
+        row = x[r * cols:(r + 1) * cols]
+        scale = 1.0 / math.sqrt(math.fsum(v * v for v in row) / cols + 1e-6)
+        ref.extend(v * scale * w for v, w in zip(row, g))
+    return [("32x64", x), ("64", g)], ref, 1e-2
+
+
 CASES = {
     "silu_gate": case_silu_gate,
     "gelu": case_gelu,
     "packed_qk": case_packed_qk,
     "matmul_center_twice": case_matmul_center_twice,
     "odd_rows": case_odd_rows,
+    "linear_t_relu": case_linear_t_relu,
+    "rmsnorm": case_rmsnorm,
 }
 
 

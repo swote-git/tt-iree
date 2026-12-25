@@ -303,6 +303,172 @@ static void expandRank1Elementwise(func::FuncOp mainFunc) {
                                      entry.getTerminator()->getOperandTypes()));
 }
 
+// Rewrites linalg.generic body ops that D2M's elementwise body conversion
+// lacks into equivalent ones it has: math.fpowi and math.powf with a constant
+// integer exponent of 1-4 become multiplies, and arith.select between the two
+// operands of an ordering arith.cmpf (how torch exports relu, clamp and
+// maximum) becomes maximumf / minimumf.
+static void canonicalizeGenericBodies(func::FuncOp mainFunc) {
+  SmallVector<Operation *> candidates;
+  mainFunc.walk([&](Operation *op) {
+    if (isa<math::FPowIOp, math::PowFOp, arith::SelectOp>(op) &&
+        op->getParentOfType<linalg::GenericOp>()) {
+      candidates.push_back(op);
+    }
+  });
+  auto smallExponent = [](Value exponent) -> std::optional<int64_t> {
+    APInt intValue;
+    if (matchPattern(exponent, m_ConstantInt(&intValue))) {
+      int64_t n = intValue.getSExtValue();
+      return n >= 1 && n <= 4 ? std::optional<int64_t>(n) : std::nullopt;
+    }
+    FloatAttr floatValue;
+    if (matchPattern(exponent, m_Constant(&floatValue))) {
+      double d = floatValue.getValueAsDouble();
+      if (d >= 1.0 && d <= 4.0 && d == static_cast<double>(int64_t(d))) {
+        return static_cast<int64_t>(d);
+      }
+    }
+    return std::nullopt;
+  };
+  for (Operation *op : candidates) {
+    OpBuilder builder(op);
+    Location loc = op->getLoc();
+    if (isa<math::FPowIOp, math::PowFOp>(op)) {
+      std::optional<int64_t> n = smallExponent(op->getOperand(1));
+      if (!n) {
+        continue;
+      }
+      Value base = op->getOperand(0), result = base;
+      for (int64_t i = 1; i < *n; ++i) {
+        result = builder.create<arith::MulFOp>(loc, result, base);
+      }
+      op->getResult(0).replaceAllUsesWith(result);
+      op->erase();
+      continue;
+    }
+    auto select = cast<arith::SelectOp>(op);
+    auto cmp = select.getCondition().getDefiningOp<arith::CmpFOp>();
+    if (!cmp || !isa<FloatType>(select.getType())) {
+      continue;
+    }
+    Value onTrue = select.getTrueValue(), onFalse = select.getFalseValue();
+    const bool same = cmp.getLhs() == onTrue && cmp.getRhs() == onFalse;
+    const bool swapped = cmp.getLhs() == onFalse && cmp.getRhs() == onTrue;
+    if (!same && !swapped) {
+      continue;
+    }
+    bool greater;
+    switch (cmp.getPredicate()) {
+    case arith::CmpFPredicate::OGT:
+    case arith::CmpFPredicate::OGE:
+    case arith::CmpFPredicate::UGT:
+    case arith::CmpFPredicate::UGE:
+      greater = true;
+      break;
+    case arith::CmpFPredicate::OLT:
+    case arith::CmpFPredicate::OLE:
+    case arith::CmpFPredicate::ULT:
+    case arith::CmpFPredicate::ULE:
+      greater = false;
+      break;
+    default:
+      continue;
+    }
+    // select(a > b, a, b) = max(a, b); swapping the arms gives min.
+    Value result =
+        greater == same
+            ? builder.create<arith::MaximumFOp>(loc, onTrue, onFalse)
+                  .getResult()
+            : builder.create<arith::MinimumFOp>(loc, onTrue, onFalse)
+                  .getResult();
+    select.replaceAllUsesWith(result);
+    select.erase();
+    if (cmp->use_empty()) {
+      cmp.erase();
+    }
+  }
+}
+
+// D2M grid selection pads a loop dimension that a generic's operands hold on
+// different grid axes for min(grid rows, grid cols) cores. A transposed-B
+// contraction holds N on B's row axis and on the result's column axis, so the
+// result's N is padded for the 10 grid rows of the P100A worker grid, while a
+// consumer of the result pads it for the 11 grid columns. Once N spans more
+// tiles than the grid has rows, the consumer cannot reblock the result and
+// grid selection asserts. Such contractions get an explicitly transposed B
+// (a separate transpose generic), which keeps N on the column axis.
+static void untransposeContractionRhs(func::FuncOp mainFunc) {
+  constexpr int64_t kGridRows = 10;
+  constexpr int64_t kTileWidth = 32;
+  SmallVector<linalg::LinalgOp> contractions;
+  mainFunc.walk([&](linalg::LinalgOp op) {
+    if (!isa<linalg::MatmulOp, linalg::BatchMatmulOp>(op) ||
+        op.getNumDpsInputs() != 2 || op.getNumDpsInits() != 1 ||
+        !op.hasPureTensorSemantics()) {
+      return;
+    }
+    const bool batch = isa<linalg::BatchMatmulOp>(op);
+    MLIRContext *ctx = op->getContext();
+    auto dims = [&](ArrayRef<unsigned> positions) {
+      SmallVector<AffineExpr> exprs;
+      for (unsigned p : positions) {
+        exprs.push_back(getAffineDimExpr(p, ctx));
+      }
+      return AffineMap::get(batch ? 4 : 3, 0, exprs, ctx);
+    };
+    // (b,) m, n, k loops.
+    SmallVector<AffineMap> transposedB =
+        batch ? SmallVector<AffineMap>{dims({0, 1, 3}), dims({0, 2, 3}),
+                                       dims({0, 1, 2})}
+              : SmallVector<AffineMap>{dims({0, 2}), dims({1, 2}),
+                                       dims({0, 1})};
+    if (op.getIndexingMapsArray() != transposedB) {
+      return;
+    }
+    auto rhsType = dyn_cast<RankedTensorType>(op->getOperand(1).getType());
+    if (!rhsType || !rhsType.hasStaticShape()) {
+      return;
+    }
+    const int64_t n = rhsType.getShape()[batch ? 1 : 0];
+    if ((n + kTileWidth - 1) / kTileWidth <= kGridRows) {
+      return;
+    }
+    contractions.push_back(op);
+  });
+  for (linalg::LinalgOp op : contractions) {
+    OpBuilder builder(op);
+    Location loc = op.getLoc();
+    Value lhs = op->getOperand(0), rhs = op->getOperand(1);
+    Value acc = op.getDpsInits()[0];
+    auto rhsType = cast<RankedTensorType>(rhs.getType());
+    SmallVector<int64_t> permutation =
+        rhsType.getRank() == 3 ? SmallVector<int64_t>{0, 2, 1}
+                               : SmallVector<int64_t>{1, 0};
+    SmallVector<int64_t> shape;
+    for (int64_t p : permutation) {
+      shape.push_back(rhsType.getShape()[p]);
+    }
+    Value init = builder.create<tensor::EmptyOp>(loc, shape,
+                                                 rhsType.getElementType());
+    Value transposed =
+        builder.create<linalg::TransposeOp>(loc, rhs, init, permutation)
+            ->getResult(0);
+    Operation *replacement;
+    if (isa<linalg::BatchMatmulOp>(op)) {
+      replacement = builder.create<linalg::BatchMatmulOp>(
+          loc, op->getResultTypes(), ValueRange{lhs, transposed},
+          ValueRange{acc});
+    } else {
+      replacement = builder.create<linalg::MatmulOp>(
+          loc, op->getResultTypes(), ValueRange{lhs, transposed},
+          ValueRange{acc});
+    }
+    op->replaceAllUsesWith(replacement);
+    op->erase();
+  }
+}
+
 static FailureOr<AdaptedDispatch> adaptDispatch(func::FuncOp funcOp) {
   if (!funcOp.getBody().hasOneBlock()) {
     return funcOp.emitError("D2M: dispatch function must have one block");
@@ -406,6 +572,8 @@ static FailureOr<AdaptedDispatch> adaptDispatch(func::FuncOp funcOp) {
         return mapping.lookupOrDefault(v);
       }));
   builder.create<func::ReturnOp>(funcOp.getLoc(), results);
+  canonicalizeGenericBodies(mainFunc);
+  untransposeContractionRhs(mainFunc);
   expandRank1Elementwise(mainFunc);
 
   llvm::raw_string_ostream os(adapted.moduleText);

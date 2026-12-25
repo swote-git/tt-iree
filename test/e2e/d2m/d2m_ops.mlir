@@ -128,3 +128,57 @@ func.func @odd_rows(%a: tensor<6x50xbf16>, %b: tensor<3x50xbf16>) -> tensor<3x50
   } -> tensor<3x50xbf16>
   return %0 : tensor<3x50xbf16>
 }
+
+// relu(x @ w^T) as torch exports a rank-2 nn.Linear + nn.ReLU: B is transposed
+// in the indexing maps and relu is cmpf + select. N spans more tiles than the
+// worker grid has rows, so the adapter feeds the matmul an explicitly
+// transposed B.
+func.func @linear_t_relu(%x: tensor<32x64xbf16>, %w: tensor<352x64xbf16>) -> tensor<32x352xbf16> {
+  %zero = arith.constant 0.000000e+00 : f32
+  %zb = arith.constant 0.000000e+00 : bf16
+  %e = tensor.empty() : tensor<32x352xf32>
+  %acc = linalg.fill ins(%zero : f32) outs(%e : tensor<32x352xf32>) -> tensor<32x352xf32>
+  %mm = linalg.matmul
+      indexing_maps = [affine_map<(m, n, k) -> (m, k)>, affine_map<(m, n, k) -> (n, k)>, affine_map<(m, n, k) -> (m, n)>]
+      ins(%x, %w : tensor<32x64xbf16>, tensor<352x64xbf16>) outs(%acc : tensor<32x352xf32>) -> tensor<32x352xf32>
+  %eb = tensor.empty() : tensor<32x352xbf16>
+  %r = linalg.generic {indexing_maps = [#id2, #id2], iterator_types = ["parallel", "parallel"]}
+      ins(%mm : tensor<32x352xf32>) outs(%eb : tensor<32x352xbf16>) {
+  ^bb0(%v: f32, %o: bf16):
+    %t = arith.truncf %v : f32 to bf16
+    %c = arith.cmpf ugt, %t, %zb : bf16
+    %s = arith.select %c, %t, %zb : bf16
+    linalg.yield %s : bf16
+  } -> tensor<32x352xbf16>
+  return %r : tensor<32x352xbf16>
+}
+
+// RMSNorm as torch exports it: x.pow(2) is math.fpowi.
+func.func @rmsnorm(%x: tensor<32x64xbf16>, %g: tensor<64xbf16>) -> tensor<32x64xbf16> {
+  %zero = arith.constant 0.000000e+00 : bf16
+  %n = arith.constant 6.400000e+01 : bf16
+  %eps = arith.constant 9.99999997E-7 : f32
+  %two = arith.constant 2 : i64
+  %e = tensor.empty() : tensor<32xbf16>
+  %fill = linalg.fill ins(%zero : bf16) outs(%e : tensor<32xbf16>) -> tensor<32xbf16>
+  %sum = linalg.generic {indexing_maps = [#id2, affine_map<(d0, d1) -> (d0)>], iterator_types = ["parallel", "reduction"]}
+      ins(%x : tensor<32x64xbf16>) outs(%fill : tensor<32xbf16>) {
+  ^bb0(%v: bf16, %acc: bf16):
+    %sq = math.fpowi %v, %two : bf16, i64
+    %a = arith.addf %sq, %acc : bf16
+    linalg.yield %a : bf16
+  } -> tensor<32xbf16>
+  %eo = tensor.empty() : tensor<32x64xbf16>
+  %r = linalg.generic {indexing_maps = [#id2, affine_map<(d0, d1) -> (d0)>, affine_map<(d0, d1) -> (d1)>, #id2], iterator_types = ["parallel", "parallel"]}
+      ins(%x, %sum, %g : tensor<32x64xbf16>, tensor<32xbf16>, tensor<64xbf16>) outs(%eo : tensor<32x64xbf16>) {
+  ^bb0(%v: bf16, %s: bf16, %w: bf16, %o: bf16):
+    %m = arith.divf %s, %n : bf16
+    %ep = arith.truncf %eps : f32 to bf16
+    %a = arith.addf %m, %ep : bf16
+    %rs = math.rsqrt %a : bf16
+    %y = arith.mulf %v, %rs : bf16
+    %z = arith.mulf %y, %w : bf16
+    linalg.yield %z : bf16
+  } -> tensor<32x64xbf16>
+  return %r : tensor<32x64xbf16>
+}
