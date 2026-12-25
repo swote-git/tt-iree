@@ -39,6 +39,7 @@
 #include "iree/hal/drivers/tenstorrent/tt_device_profiler.h"
 #include "iree/hal/drivers/tenstorrent/tt_fill.h"
 #include "iree/hal/drivers/tenstorrent/tt_d2m_program_cache.h"
+#include "iree/hal/drivers/tenstorrent/tt_d2m_stage_kernel.h"
 #include "iree/hal/drivers/tenstorrent/tt_native_program_cache.h"
 #include "tt-metalium/bfloat16.hpp"
 #include "tt-metalium/device.hpp"
@@ -3946,7 +3947,10 @@ static iree_status_t iree_hal_tt_device_queue_execute(
                                 cmd.export_ordinal);
       }
       const bool native = iree_hal_tt_is_native_v13(params);
-      if (!native) {
+      const bool d2m = params->dispatch_kind ==
+                       TT_IREE_TTEX_DISPATCH_KIND_D2M_PROGRAM_LIST;
+      // D2M dispatches drain for themselves when they stage through the host.
+      if (!native && !d2m) {
         IREE_RETURN_IF_ERROR(iree_hal_tt_drain_inflight(device, &inflight));
       }
 
@@ -4016,9 +4020,9 @@ static iree_status_t iree_hal_tt_device_queue_execute(
 
       if (params->dispatch_kind ==
           TT_IREE_TTEX_DISPATCH_KIND_D2M_PROGRAM_LIST) {
-        // Earlier work was drained above (D2M is not a native-v13 kind).
         IREE_RETURN_IF_ERROR(iree_hal_tt_execute_d2m_program_list(
-            device, params, cmd, binding_table));
+            device, params, cmd, binding_table, &inflight,
+            /*nonblocking=*/native_inflight != nullptr));
         IREE_RETURN_IF_ERROR(complete_dispatch());
         continue;
       }

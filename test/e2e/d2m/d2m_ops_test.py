@@ -14,6 +14,8 @@ The cases cover the D2M boundary forms and fixes:
 - packed_qk: q and k loaded as slices of one binding.
 - matmul_center_twice: deduplicated executables whose binding offsets are
   push constants, and a multicast matmul with local semaphores.
+- odd_rows: a binding offset and rows that are not 64-byte aligned, for the
+  device staging of inputs and results.
 """
 
 import argparse
@@ -122,11 +124,20 @@ def case_matmul_center_twice(rng):
     return [("64x128", a), ("128x128", w1), ("128x128", w2)], ref, 1e-2
 
 
+def case_odd_rows(rng):
+    a = rng.uniform(6 * 50, 2.0)
+    b = rng.uniform(3 * 50, 2.0)
+    x = a[3 * 50:]
+    ref = [p * q + p for p, q in zip(x, b)]
+    return [("6x50", a), ("3x50", b)], ref, 1e-2
+
+
 CASES = {
     "silu_gate": case_silu_gate,
     "gelu": case_gelu,
     "packed_qk": case_packed_qk,
     "matmul_center_twice": case_matmul_center_twice,
+    "odd_rows": case_odd_rows,
 }
 
 

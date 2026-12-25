@@ -1,6 +1,7 @@
 // Small transformer-style ops for the D2M path (--iree-tenstorrent-d2m=all).
 // d2m_ops_test.py computes the references.
 
+#id2 = affine_map<(d0, d1) -> (d0, d1)>
 #id3 = affine_map<(d0, d1, d2) -> (d0, d1, d2)>
 
 // silu(a) * b. IREE flattens the dispatch to rank 1; %x feeds the in-place
@@ -110,4 +111,20 @@ func.func private @center(%a: tensor<64x128xbf16>) -> tensor<64x128xbf16> {
     linalg.yield %c : bf16
   } -> tensor<64x128xbf16>
   return %r : tensor<64x128xbf16>
+}
+
+// x * y + x with x sliced from row 3 of %a: the binding starts 300 bytes into
+// %a and rows are 100 bytes, so device staging moves runs whose HAL offsets
+// are not 64-byte aligned.
+func.func @odd_rows(%a: tensor<6x50xbf16>, %b: tensor<3x50xbf16>) -> tensor<3x50xbf16> {
+  %x = tensor.extract_slice %a[3, 0] [3, 50] [1, 1] : tensor<6x50xbf16> to tensor<3x50xbf16>
+  %e = tensor.empty() : tensor<3x50xbf16>
+  %0 = linalg.generic {indexing_maps = [#id2, #id2, #id2], iterator_types = ["parallel", "parallel"]}
+      ins(%x, %b : tensor<3x50xbf16>, tensor<3x50xbf16>) outs(%e : tensor<3x50xbf16>) {
+  ^bb0(%p: bf16, %q: bf16, %o: bf16):
+    %m = arith.mulf %p, %q : bf16
+    %r = arith.addf %m, %p : bf16
+    linalg.yield %r : bf16
+  } -> tensor<3x50xbf16>
+  return %0 : tensor<3x50xbf16>
 }

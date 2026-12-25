@@ -28,6 +28,7 @@ set(TT_HAL_DRIVER_HDRS
   tt_native_dispatch.inc
   tt_d2m_dispatch.inc
   tt_d2m_program_cache.h
+  tt_d2m_stage_kernel.h
   tt_native_partition.h
   tt_allocator.h
   tt_device_profiler.h
