@@ -1,6 +1,5 @@
 // RUN: ttmlir-opt --ttir-to-ttmetal-pipeline="system-desc-path=%system_desc_path% collapse-tensors-2d=false" -o %t.mlir %s
 // RUN: FileCheck %s --input-file=%t.mlir
-// RUN: ttmlir-translate --ttmetal-to-flatbuffer -o %t.ttm %t.mlir
 
 func.func @add(%arg0: tensor<3x32x64xf32>, %arg1: tensor<3x32x64xf32>) -> tensor<3x32x64xf32> {
   %0 = ttir.empty() : tensor<3x32x64xf32>

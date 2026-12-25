@@ -15,7 +15,6 @@
 #include "ttmlir/Dialect/TTKernel/IR/TTKernelOps.h"
 #include "ttmlir/Dialect/TTKernel/IR/TTKernelOpsTypes.h"
 #include "ttmlir/Dialect/TTMetal/IR/TTMetal.h"
-#include "ttmlir/Dialect/TTNN/IR/TTNN.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/EmitC/IR/EmitC.h"
@@ -69,7 +68,7 @@ struct ConvertD2MToTTKernel
     target.addLegalDialect<ttmetal::TTMetalDialect>();
     target.addLegalDialect<ttcore::TTCoreDialect>();
     target.addLegalDialect<ttkernel::TTKernelDialect>();
-    target.addLegalDialect<ttnn::TTNNDialect>();
+    target.addLegalDialect("ttnn");
     target.addLegalDialect<scf::SCFDialect>();
     target.addLegalDialect<emitc::EmitCDialect>();
     target.addIllegalDialect<math::MathDialect>();
@@ -90,7 +89,7 @@ struct ConvertD2MToTTKernel
 
     if (ttnnMode) {
       target.addLegalOp<ttir::TTNNMetalLayoutCastOp>();
-      target.addLegalDialect<ttnn::TTNNDialect>();
+      target.addLegalDialect("ttnn");
     }
 
     auto isHostScalarLoadStore = [](Operation *op, MemRefType memrefType) {

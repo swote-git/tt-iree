@@ -12,8 +12,7 @@
 #include "ttmlir/Dialect/TTIR/Utils/QuantUtils.h"
 #include "ttmlir/Dialect/TTIR/Utils/Utils.h"
 #include "ttmlir/Dialect/TTIR/Utils/VerificationUtils.h"
-#include "ttmlir/Dialect/TTNN/IR/TTNNOpsAttrs.h"
-#include "ttmlir/Dialect/TTNN/Types/Types.h"
+#include "ttmlir/Dialect/TTCore/Utils/TTNNInterop.h"
 #include "ttmlir/Utils.h"
 
 #include "mlir/Dialect/CommonFolders.h"
@@ -4558,12 +4557,10 @@ mlir::LogicalResult mlir::tt::ttir::TTNNMetalLayoutCastOp::verify() {
 
   const bool inputIsTTNNTensor =
       maybeInputTensor &&
-      (mlir::isa<mlir::tt::ttnn::TTNNLayoutAttr>(maybeInputAttr) ||
-       mlir::isa<mlir::tt::ttnn::TTNNNDLayoutAttr>(maybeInputAttr));
+      mlir::tt::ttcore::isTTNNLayout(maybeInputAttr);
   const bool outputIsTTNNTensor =
       maybeOutputTensor &&
-      (mlir::isa<mlir::tt::ttnn::TTNNLayoutAttr>(maybeOutputAttr) ||
-       mlir::isa<mlir::tt::ttnn::TTNNNDLayoutAttr>(maybeOutputAttr));
+      mlir::tt::ttcore::isTTNNLayout(maybeOutputAttr);
 
   const bool inputIsMetalTensor =
       maybeInputTensor &&
@@ -4667,8 +4664,7 @@ mlir::LogicalResult mlir::tt::ttir::TTNNMetalLayoutCastOp::bufferize(
   if (mlir::isa<mlir::tt::ttcore::MetalLayoutAttr>(inputEncoding)) {
     // metal_layout -> ttnn_layout becomes memref -> ttnn_layout
     bool isTTNNLayout =
-        mlir::isa<mlir::tt::ttnn::TTNNLayoutAttr>(outputEncoding) ||
-        mlir::isa<mlir::tt::ttnn::TTNNNDLayoutAttr>(outputEncoding);
+        mlir::tt::ttcore::isTTNNLayout(outputEncoding);
     TT_assertv(isTTNNLayout,
                "Output tensor must have ttnn_layout or ttnn_nd_layout");
     auto maybeInputBuf =
@@ -4682,8 +4678,7 @@ mlir::LogicalResult mlir::tt::ttir::TTNNMetalLayoutCastOp::bufferize(
   } else if (mlir::isa<mlir::tt::ttcore::MetalLayoutAttr>(outputEncoding)) {
     // ttnn_layout -> metal_layout becomes ttnn_layout -> memref
     bool isTTNNLayout =
-        mlir::isa<mlir::tt::ttnn::TTNNLayoutAttr>(inputEncoding) ||
-        mlir::isa<mlir::tt::ttnn::TTNNNDLayoutAttr>(inputEncoding);
+        mlir::tt::ttcore::isTTNNLayout(inputEncoding);
     TT_assertv(isTTNNLayout,
                "Input tensor must have ttnn_layout or ttnn_nd_layout");
     ::llvm::SmallVector<mlir::Value> dummy;
@@ -6068,7 +6063,7 @@ void mlir::tt::ttir::UpdateCacheOp::getCanonicalizationPatterns(
   int64_t headDim = cacheShape[3];
   int64_t numUsers = updateIndexShape[0];
 
-  if (!usingStaticCache && blockSize % ttnn::TILE_HEIGHT != 0) {
+  if (!usingStaticCache && blockSize % ttcore::TileType::getDefaultShape()[0] != 0) {
     return emitOpError("Block size must be divisible by 32, got " +
                        std::to_string(blockSize));
   }

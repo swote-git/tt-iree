@@ -14,8 +14,8 @@
 #include "ttmlir/Dialect/D2M/Utils/VirtualGrid.h"
 #include "ttmlir/Dialect/TTCore/IR/TTCore.h"
 #include "ttmlir/Dialect/TTCore/IR/TTCoreOpsTypes.h"
+#include "ttmlir/Dialect/TTCore/Utils/TTNNInterop.h"
 #include "ttmlir/Dialect/TTIR/IR/TTIROps.h"
-#include "ttmlir/Dialect/TTNN/IR/TTNNOpsAttrs.h"
 #include "ttmlir/Utils.h"
 
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
@@ -123,157 +123,7 @@ protected:
       return false;
     }
 
-    return mlir::isa_and_nonnull<ttnn::TTNNLayoutAttr>(tensor.getEncoding()) ||
-           mlir::isa_and_nonnull<ttnn::TTNNNDLayoutAttr>(tensor.getEncoding());
-  }
-
-  template <typename LayoutAttr>
-  void assertTTNNLayoutSupported(LayoutAttr ttnnLayout) const {
-    assert(ttnnLayout.isDeviceBufferType() && "Must be a device tensor");
-
-    // With these assumptions we can use the default alignment and dim
-    // collapsing behavior in the MetalLayoutAttr.
-    assert(ttnnLayout.isTiled() &&
-           "Row major TTNN layouts are not supported yet");
-    assert(
-        mlir::cast<ttcore::TileType>(ttnnLayout.getElementType()).getHeight() ==
-            ttcore::TileType::getDefaultShape()[0] &&
-        "Only default tile shape is supported");
-    assert(
-        mlir::cast<ttcore::TileType>(ttnnLayout.getElementType()).getWidth() ==
-            ttcore::TileType::getDefaultShape()[1] &&
-        "Only default tile shape is supported");
-  }
-
-  llvm::SmallVector<int64_t>
-  getImpliedNDGrid(ArrayRef<int64_t> tensorShape,
-                   ttnn::TTNNNDLayoutAttr ttnnLayout) const {
-    llvm::ArrayRef<int64_t> shardShape = ttnnLayout.getMemref().getShape();
-    assert(shardShape.size() == tensorShape.size() &&
-           "shard shape and tensor shape must have same rank");
-
-    llvm::SmallVector<int64_t> impliedGrid;
-    for (size_t i = 0; i < tensorShape.size(); ++i) {
-      assert(shardShape[i] != 0 && "shard shape entry must not be zero");
-      assert(tensorShape[i] % shardShape[i] == 0 &&
-             "tensor dims must be divisible by shard dims for virtual grid");
-      impliedGrid.push_back(tensorShape[i] / shardShape[i]);
-    }
-
-    // Divide out the tile shape for the last two dimensions.
-    if (impliedGrid.size() == 1) {
-      impliedGrid[0] /= ttcore::TileType::getDefaultShape()[1];
-    } else {
-      impliedGrid[impliedGrid.size() - 1] /=
-          ttcore::TileType::getDefaultShape()[0];
-      impliedGrid[impliedGrid.size() - 2] /=
-          ttcore::TileType::getDefaultShape()[1];
-    }
-
-    return impliedGrid;
-  }
-
-  llvm::SmallVector<int64_t>
-  getLegacyGrid(ttnn::TTNNLayoutAttr ttnnLayout) const {
-    llvm::SmallVector<int64_t> ttnnGridShape(ttnnLayout.getGridShape());
-
-    bool legacyWithVirtualGrid = ttnnLayout.getMemLayout().getValue() ==
-                                     ttnn::TensorMemoryLayout::HeightSharded ||
-                                 ttnnLayout.getMemLayout().getValue() ==
-                                     ttnn::TensorMemoryLayout::WidthSharded;
-    if (!legacyWithVirtualGrid) {
-      return ttnnGridShape;
-    }
-
-    if (ttnnLayout.getMemLayout().getValue() ==
-        ttnn::TensorMemoryLayout::HeightSharded) {
-      return {ttnnGridShape[0] * ttnnGridShape[1], 1};
-    }
-    return {1, ttnnGridShape[0] * ttnnGridShape[1]};
-  }
-
-  llvm::SmallVector<int64_t>
-  getGridForTTNNTensor(RankedTensorType tensorType) const {
-    if (auto ttnnLayout =
-            mlir::dyn_cast<ttnn::TTNNLayoutAttr>(tensorType.getEncoding())) {
-      return getLegacyGrid(ttnnLayout);
-    }
-
-    if (auto ndLayout =
-            mlir::dyn_cast<ttnn::TTNNNDLayoutAttr>(tensorType.getEncoding())) {
-      return getImpliedNDGrid(tensorType.getShape(), ndLayout);
-    }
-
-    llvm_unreachable("Unsupported layout for TTNN Tensor");
-  }
-
-  template <typename LayoutAttr>
-  std::tuple<ttcore::MemorySpace, Type, ttcore::TensorMemoryLayout>
-  extractLayoutInfo(LayoutAttr layout) const {
-    return {layout.getBufferType() == ttnn::BufferType::DRAM
-                ? ttcore::MemorySpace::DeviceDRAM
-                : ttcore::MemorySpace::DeviceL1,
-            layout.getElementType(),
-            layout.getMemLayout().getValue() ==
-                    ttnn::TensorMemoryLayout::Interleaved
-                ? ttcore::TensorMemoryLayout::Interleaved
-                : ttcore::TensorMemoryLayout::Sharded};
-  }
-
-  RankedTensorType
-  getMetalTensorFromTTNNTensor(mlir::ConversionPatternRewriter &rewriter,
-                               Value value) const {
-    auto tensorType = mlir::cast<mlir::RankedTensorType>(value.getType());
-    Attribute ttnnLayout = tensorType.getEncoding();
-
-    auto [memSpace, elementType, memLayout] = [&]()
-        -> std::tuple<ttcore::MemorySpace, Type, ttcore::TensorMemoryLayout> {
-      if (auto ndLayout = mlir::dyn_cast<ttnn::TTNNNDLayoutAttr>(ttnnLayout)) {
-        return extractLayoutInfo(ndLayout);
-      }
-      if (auto layout = mlir::dyn_cast<ttnn::TTNNLayoutAttr>(ttnnLayout)) {
-        return extractLayoutInfo(layout);
-      }
-      llvm_unreachable("Unsupported layout for TTNN Tensor");
-    }();
-
-    auto optimalGrid = getGridForTTNNTensor(tensorType);
-
-    llvm::SmallVector<int64_t> dimAlignments(tensorType.getShape().size(), 1);
-    if (dimAlignments.size() == 1) {
-      dimAlignments[0] = ttcore::TileType::getDefaultShape()[1];
-    } else {
-      dimAlignments[dimAlignments.size() - 1] =
-          ttcore::TileType::getDefaultShape()[0];
-      dimAlignments[dimAlignments.size() - 2] =
-          ttcore::TileType::getDefaultShape()[1];
-    }
-
-    ttcore::MetalLayoutAttr metalLayout;
-    if (mlir::isa<ttnn::TTNNNDLayoutAttr>(ttnnLayout)) {
-      // There is no dim collapsing for ND layouts.
-      auto emptyIntervalType = RankedTensorType::get(
-          {0, 2}, IntegerType::get(rewriter.getContext(), 64));
-      DenseIntElementsAttr emptyCollapseIntervals =
-          DenseIntElementsAttr::get(emptyIntervalType, ArrayRef<int64_t>{});
-      metalLayout = ttcore::MetalLayoutAttr::get(
-          rewriter.getContext(), tensorType.getShape(), memSpace, memLayout,
-          emptyCollapseIntervals, dimAlignments);
-    } else {
-      metalLayout = ttcore::MetalLayoutAttr::get(
-          rewriter.getContext(), tensorType.getShape(), memSpace, memLayout,
-          ttcore::MetalLayoutAttr::computeDefaultCollapsedIntervals(
-              rewriter.getContext(), tensorType.getShape().size()),
-          dimAlignments);
-    }
-
-    llvm::SmallVector<int64_t> unshardedShape =
-        metalLayout.getPhysicalShape(ttcore::TileType::getDefaultShape());
-
-    llvm::SmallVector<int64_t> shardedShape = metalLayout.getDeviceShape(
-        optimalGrid, ttcore::TileType::getDefaultShape());
-
-    return mlir::RankedTensorType::get(shardedShape, elementType, metalLayout);
+    return ttcore::isTTNNLayout(tensor.getEncoding());
   }
 
   static void copyVirtualGridAttrs(d2m::EmptyOp dst, d2m::EmptyOp src) {
@@ -321,64 +171,7 @@ protected:
                               mlir::ConversionPatternRewriter &rewriter,
                               ttcore::OOBVal oobVal,
                               RankedTensorType logicalType = {}) const {
-    bool isTTNN = isTTNNTensor(value.getType());
-    if (isTTNN) {
-      assert(ttnnMode && "Unexpected TTNN tensor as op operand");
-      auto metalTensorType = getMetalTensorFromTTNNTensor(rewriter, value);
-      auto metalCastOp = rewriter.create<ttir::TTNNMetalLayoutCastOp>(
-          value.getLoc(), metalTensorType, value);
-
-      // Propagate both VGM maps for height/width sharded TTNN layouts
-      // so that downstream passes (GenericOp::build, getMemoryMap, etc.)
-      // can discover the virtual-to-physical core mapping.
-      auto inputEncoding =
-          mlir::cast<RankedTensorType>(value.getType()).getEncoding();
-      if (auto ttnnLayout =
-              mlir::dyn_cast_if_present<ttnn::TTNNLayoutAttr>(inputEncoding)) {
-        auto memLayout = ttnnLayout.getMemLayout().getValue();
-        if (memLayout == ttnn::TensorMemoryLayout::HeightSharded ||
-            memLayout == ttnn::TensorMemoryLayout::WidthSharded) {
-          llvm::SmallVector<int64_t> ttnnGridShape(ttnnLayout.getGridShape());
-          llvm::SmallVector<int64_t> virtualGrid;
-          if (memLayout == ttnn::TensorMemoryLayout::HeightSharded) {
-            virtualGrid = {ttnnGridShape[0] * ttnnGridShape[1], 1};
-          } else {
-            virtualGrid = {1, ttnnGridShape[0] * ttnnGridShape[1]};
-          }
-          auto [forwardMap, inverseMap] =
-              ttmlir::d2m::utils::grids::createCoreVirtMaps(
-                  rewriter.getContext(), virtualGrid, ttnnGridShape);
-          metalCastOp.setVirtualGridInverseMappingAttr(
-              AffineMapAttr::get(inverseMap));
-          metalCastOp.setVirtualGridForwardMappingAttr(
-              AffineMapAttr::get(forwardMap));
-        }
-      }
-
-      ttcore::MemorySpace metalTensorMemSpace =
-          mlir::cast<ttcore::MetalLayoutAttr>(metalTensorType.getEncoding())
-              .getMemorySpace();
-      if (metalTensorMemSpace == ttcore::MemorySpace::DeviceL1) {
-        // Reblock L1 operand to unit grid to align with other operands while
-        // preserving original TTNN tensor shape. These views will be removed in
-        // GridSelection by insertTTNNDRAMViews().
-        llvm::SmallVector<int64_t> unitGrid(
-            metalTensorType.getShape().size() / 2, 1);
-        auto [newTensorShape, reblockMap] =
-            ttmlir::utils::calculateReblockMapForGrid(
-                metalTensorType.getShape(), unitGrid,
-                metalTensorType.getContext());
-        auto unitGridType = RankedTensorType::get(
-            newTensorShape, metalTensorType.getElementType(),
-            metalTensorType.getEncoding());
-        auto unitReblockingView = rewriter.create<d2m::ViewLayoutOp>(
-            value.getLoc(), unitGridType, metalCastOp->getResult(0), reblockMap,
-            /*reinterpretLayout=*/false);
-        return unitReblockingView.getResult();
-      }
-      // For DRAM operands, we can return the metal cast result directly.
-      return metalCastOp->getResult(0);
-    }
+    assert(!isTTNNTensor(value.getType()) && "TTNN tensors are not supported");
 
     auto tensorType = mlir::cast<mlir::RankedTensorType>(value.getType());
     // Relayouts of already-layouted values can still need the original logical
@@ -713,34 +506,8 @@ protected:
   mlir::Value createScaler(mlir::ConversionPatternRewriter &rewriter,
                            mlir::Location loc, mlir::RankedTensorType inputType,
                            double fillValue = 1.0) const {
-    mlir::MLIRContext *ctx = rewriter.getContext();
     mlir::Type elementType = inputType.getElementType();
     mlir::Attribute encoding = nullptr;
-
-    if (auto ttnnLayout = mlir::dyn_cast_if_present<ttnn::TTNNLayoutAttr>(
-            inputType.getEncoding())) {
-      llvm::SmallVector<int64_t> gridShape{1, 1};
-      auto tileType = ttcore::TileType::get(
-          elementType, ttcore::TileType::getDefaultShape());
-      auto memref = mlir::MemRefType::get(
-          {1, 1}, tileType, mlir::MemRefLayoutAttrInterface{},
-          ttnnLayout.getMemref().getMemorySpace());
-
-      auto memLayout = ttnnLayout.getMemLayout();
-      ttnn::CoreRangeSetAttr coreRangeSet{};
-      if (memLayout && isShardedMemoryLayout(memLayout.getValue())) {
-        coreRangeSet = ttnn::CoreRangeSetAttr::get(
-            ctx, ttnn::CoreRangeAttr::get(
-                     ctx, ttnn::CoreCoordAttr::get(ctx, 0, 0),
-                     ttnn::CoreCoordAttr::get(ctx, gridShape[1] - 1,
-                                              gridShape[0] - 1)));
-      }
-
-      encoding = ttnn::TTNNLayoutAttr::get(
-          rewriter.getContext(), rewriter.getMultiDimIdentityMap(2),
-          /*gridShape=*/gridShape, memref, ttnnLayout.getMemLayout(),
-          /*tensorMesh=*/nullptr, /*ignorePhysicalLayout=*/false, coreRangeSet);
-    }
 
     mlir::RankedTensorType scalerType = mlir::RankedTensorType::get(
         ttcore::TileType::getDefaultShape(), elementType, encoding);
@@ -3083,8 +2850,6 @@ public:
                                false),
         OpConversionPattern<ttir::ToLayoutOp>(typeConverter, context) {}
 
-  using D2MNamedRewriterCommon::getMetalTensorFromTTNNTensor;
-
   LogicalResult
   matchAndRewrite(ttir::ToLayoutOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
@@ -3100,107 +2865,8 @@ public:
       rewriter.replaceOp(op, newOp.getResult(0));
       return success();
     }
-    return rewriteIfTTNNModeEnabled(op, adaptor, rewriter);
-  }
-
-private:
-  // Compute the virtualGridInverseMapping (inverse) and
-  // virtualGridForwardMapping (forward) for a TTNN legacy layout's shard
-  // strategy.  Returns both maps as a pair, or nullopt if the layout does not
-  // imply a virtual grid.
-  static std::optional<std::pair<AffineMap, AffineMap>>
-  computeLegacyVirtualGridMaps(MLIRContext *ctx,
-                               ttnn::TTNNLayoutAttr ttnnLayout) {
-    auto memLayout = ttnnLayout.getMemLayout().getValue();
-    bool legacyWithVirtualGrid =
-        memLayout == ttnn::TensorMemoryLayout::HeightSharded ||
-        memLayout == ttnn::TensorMemoryLayout::WidthSharded;
-    if (!legacyWithVirtualGrid) {
-      return std::nullopt;
-    }
-
-    llvm::SmallVector<int64_t> ttnnGridShape(ttnnLayout.getGridShape());
-    llvm::SmallVector<int64_t> virtualGrid;
-    if (memLayout == ttnn::TensorMemoryLayout::HeightSharded) {
-      virtualGrid = {ttnnGridShape[0] * ttnnGridShape[1], 1};
-    } else {
-      virtualGrid = {1, ttnnGridShape[0] * ttnnGridShape[1]};
-    }
-
-    auto [forwardMap, inverseMap] =
-        ttmlir::d2m::utils::grids::createCoreVirtMaps(ctx, virtualGrid,
-                                                      ttnnGridShape);
-    return std::make_pair(forwardMap, inverseMap);
-  }
-
-  // Set both virtualGridInverseMapping (inverse) and virtualGridForwardMapping
-  // (forward) on a TTNNMetalLayoutCastOp when the TTNN layout implies a
-  // virtual grid.
-  static void propagateVGMToCastOp(MLIRContext *ctx,
-                                   ttir::TTNNMetalLayoutCastOp castOp,
-                                   Attribute encoding) {
-    auto ttnnLayout = mlir::dyn_cast_if_present<ttnn::TTNNLayoutAttr>(encoding);
-    if (!ttnnLayout) {
-      return;
-    }
-    if (auto maps = computeLegacyVirtualGridMaps(ctx, ttnnLayout)) {
-      auto [forwardMap, inverseMap] = *maps;
-      castOp.setVirtualGridInverseMappingAttr(AffineMapAttr::get(inverseMap));
-      castOp.setVirtualGridForwardMappingAttr(AffineMapAttr::get(forwardMap));
-    }
-  }
-
-  LogicalResult
-  rewriteIfTTNNModeEnabled(ttir::ToLayoutOp op, OpAdaptor adaptor,
-                           ConversionPatternRewriter &rewriter) const {
-    /* Lowers ttir.to_layout with TTNN tensor operands when ttnnMode is enabled,
-       to d2m.to_layout with Metal tensor operands. This is done by
-       auto-inserting casts to/from tensors with MetalLayoutAttr, which
-       downstream passes support. The conversion flow is:
-       1. Cast TTNN input to Metal layout
-       2. Create d2m.empty with TTNN output layout
-       3. Cast the d2m.empty from TTNN to Metal layout
-       4. Create d2m.to_layout with Metal input cast and d2m.empty cast
-       5. Cast result back to TTNN layout
-    */
-    auto outType = mlir::cast<RankedTensorType>(op.getOutput().getType());
-    bool outputIsTTNN =
-        mlir::isa_and_nonnull<ttnn::TTNNLayoutAttr>(outType.getEncoding());
-    TT_assertv(
-        outputIsTTNN,
-        "expected output type to have TTNN layout when ttnnMode is enabled");
-    // TTNN output handling.
-    // Convert input to Metal layout if needed.
-    Value metalInput = adaptor.getInput();
-    auto inputType = mlir::cast<RankedTensorType>(adaptor.getInput().getType());
-    if (mlir::isa_and_nonnull<ttnn::TTNNLayoutAttr>(inputType.getEncoding())) {
-      auto inputMetalType =
-          getMetalTensorFromTTNNTensor(rewriter, adaptor.getInput());
-      auto inputCast = rewriter.create<ttir::TTNNMetalLayoutCastOp>(
-          op.getLoc(), inputMetalType, adaptor.getInput());
-      propagateVGMToCastOp(rewriter.getContext(), inputCast,
-                           inputType.getEncoding());
-      metalInput = inputCast.getResult();
-    }
-    auto outputMetalType =
-        getMetalTensorFromTTNNTensor(rewriter, op.getOutput());
-    // Create d2m.empty for TTNN layout.
-    Value metalEmpty = rewriter.create<d2m::EmptyOp>(
-        op.getLoc(), outType.getShape(), outType.getElementType(),
-        outType.getEncoding());
-    // Cast TTNN empty to Metal layout.
-    auto metalCast = rewriter.create<ttir::TTNNMetalLayoutCastOp>(
-        op.getLoc(), outputMetalType, metalEmpty);
-    propagateVGMToCastOp(rewriter.getContext(), metalCast,
-                         outType.getEncoding());
-    // Create d2m.to_layout with Metal types.
-    auto metalToLayout =
-        rewriter.create<d2m::ToLayoutOp>(op.getLoc(), metalInput, metalCast);
-    // Cast back to TTNN.
-    auto ttnnResult = rewriter.create<ttir::TTNNMetalLayoutCastOp>(
-        op.getLoc(), outType, metalToLayout.getResult(0));
-    rewriter.replaceOp(op, ttnnResult.getResult());
-    return success();
+    // tt-iree: ttnn-mode (TTNN tensor operands) is not supported.
+    return rewriter.notifyMatchFailure(op, "ttnn-mode is not supported");
   }
 };
 
@@ -3213,8 +2879,7 @@ class D2MEmptyOpRewriter : public OpConversionPattern<ttir::EmptyOp> {
                   ConversionPatternRewriter &rewriter) const override {
     auto resultType = op.getResult().getType();
     auto tensorType = cast<RankedTensorType>(resultType);
-    bool outputIsTTNN =
-        mlir::isa_and_nonnull<ttnn::TTNNLayoutAttr>(resultType.getEncoding());
+    bool outputIsTTNN = ttcore::isTTNNLayout(resultType.getEncoding());
 
     if (outputIsTTNN) {
       // If a user of a ttir.empty is a ttir.to_layout, erase the ttir.empty
@@ -5572,7 +5237,12 @@ public:
         .addLegalOp<::mlir::tensor::EmptyOp, ::mlir::tensor::ExtractOp,
                     ::mlir::tensor::FromElementsOp, ::mlir::tensor::InsertOp>();
 
-    if (failed(applyPartialConversion(module, target, std::move(patterns)))) {
+    // D2MMatmulBlockToLinalgGeneric replaces uses conditionally
+    // (replaceAllUsesExcept), which newer MLIR rejects in rollback mode.
+    ConversionConfig conversionConfig;
+    conversionConfig.allowPatternRollback = false;
+    if (failed(applyPartialConversion(module, target, std::move(patterns),
+                                      conversionConfig))) {
       signalPassFailure();
     }
   }

@@ -1,4 +1,4 @@
-add_mlir_conversion_library(TTMLIRD2MToTTKernel
+tt_d2m_add_library(TTMLIRD2MToTTKernel
   D2MToTTKernel.cpp
   D2MToTTKernelPass.cpp
 

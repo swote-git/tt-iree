@@ -1,10 +1,10 @@
-add_mlir_dialect_library(MLIRTTMetalDialect
+tt_d2m_add_library(MLIRTTMetalDialect
         TTMetalDialect.cpp
         TTMetalOps.cpp
         TTMetalOpsTypes.cpp
 
         ADDITIONAL_HEADER_DIRS
-        ${PROJECT_SOURCE_DIR}/include/ttmlir
+        ${TT_D2M_SOURCE_DIR}/include/ttmlir
 
         DEPENDS
         MLIRTTMetalOpsIncGen

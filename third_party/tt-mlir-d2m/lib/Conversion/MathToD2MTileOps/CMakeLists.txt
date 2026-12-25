@@ -1,4 +1,4 @@
-add_mlir_conversion_library(TTMLIRMathToD2MTileOps
+tt_d2m_add_library(TTMLIRMathToD2MTileOps
   MathToD2MTileOps.cpp
 
   DEPENDS

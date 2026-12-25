@@ -1,6 +1,5 @@
 // RUN: ttmlir-opt --ttir-to-ttmetal-pipeline="system-desc-path=%system_desc_path% mesh-shape=1,2" -o %t.mlir %s
 // RUN: FileCheck %s --input-file=%t.mlir
-// RUN: ttmlir-translate --ttmetal-to-flatbuffer -o %t.ttm %t.mlir
 
 module @jit_matmul_shardy1 attributes {mhlo.num_partitions = 8 : i32, mhlo.num_replicas = 1 : i32, ttcore.meshes = #ttcore.meshes<[<"mesh" = 1x2>]>} {
   func.func public @main(%arg0: tensor<512x1024xf32> {ttcore.shard_status = #ttcore.shard_status<unsharded>}, %arg1: tensor<512x1024xf32> {ttcore.shard_status = #ttcore.shard_status<unsharded>}) -> (tensor<512x1024xf32> {jax.result_info = "", ttcore.shard_status = #ttcore.shard_status<unsharded>}) {

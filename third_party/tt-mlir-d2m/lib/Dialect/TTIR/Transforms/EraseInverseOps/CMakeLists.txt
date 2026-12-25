@@ -1,4 +1,4 @@
-add_mlir_dialect_library(MLIRTTIREraseInverseOps
+tt_d2m_add_library(MLIRTTIREraseInverseOps
         EraseInverseOps.cpp
         ConstevalForwardAnalysis.cpp
         BroadcastCommutePatterns.cpp
@@ -10,7 +10,7 @@ add_mlir_dialect_library(MLIRTTIREraseInverseOps
         SoftmaxCommutePatterns.cpp
 
         ADDITIONAL_HEADER_DIRS
-        ${PROJECT_SOURCE_DIR}/include/ttmlir
+        ${TT_D2M_SOURCE_DIR}/include/ttmlir
 
         DEPENDS
         MLIRTTIROpsIncGen

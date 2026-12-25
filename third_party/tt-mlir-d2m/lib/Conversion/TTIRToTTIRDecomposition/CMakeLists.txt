@@ -1,9 +1,9 @@
-add_mlir_conversion_library(TTMLIRTTIRToTTIRDecomposition
+tt_d2m_add_library(TTMLIRTTIRToTTIRDecomposition
   TTIRToTTIRDecomposition.cpp
   TTIRToTTIRDecompositionPass.cpp
 
   ADDITIONAL_HEADER_DIRS
-  ${PROJECT_SOURCE_DIR}/include/ttmlir/Conversion/TTIRToTTIR
+  ${TT_D2M_SOURCE_DIR}/include/ttmlir/Conversion/TTIRToTTIR
 
   DEPENDS
   TTMLIRConversionPassIncGen

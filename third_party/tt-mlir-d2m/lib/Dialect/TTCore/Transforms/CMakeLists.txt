@@ -1,4 +1,4 @@
-add_mlir_dialect_library(MLIRTTTransforms
+tt_d2m_add_library(MLIRTTTransforms
         MarkFunctionsAsForward.cpp
         OptimizationBarrierFold.cpp
         TTCoreModuleWrap.cpp
@@ -6,7 +6,7 @@ add_mlir_dialect_library(MLIRTTTransforms
         TTCoreRegisterDevice.cpp
 
         ADDITIONAL_HEADER_DIRS
-        ${PROJECT_SOURCE_DIR}/include/ttmlir
+        ${TT_D2M_SOURCE_DIR}/include/ttmlir
 
         LINK_LIBS PUBLIC
         MLIRBufferizationTransforms

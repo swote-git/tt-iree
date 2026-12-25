@@ -1,9 +1,9 @@
-add_mlir_translation_library(TTKernelTargetCpp
+tt_d2m_add_library(TTKernelTargetCpp
     TTKernelToCpp.cpp
     TTKernelToCppRegistration.cpp
 
     ADDITIONAL_HEADER_DIRS
-    ${PROJECT_SOURCE_DIR}/include/Target/TTKernel
+    ${TT_D2M_SOURCE_DIR}/include/Target/TTKernel
 
     DEPENDS
     TTKernelGeneratedLLKHeaders

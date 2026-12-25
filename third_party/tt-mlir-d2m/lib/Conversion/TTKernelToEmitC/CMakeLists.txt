@@ -1,9 +1,9 @@
-add_mlir_conversion_library(TTMLIRTTKernelToEmitC
+tt_d2m_add_library(TTMLIRTTKernelToEmitC
   RemoveDeadEmitCExpressions.cpp
   TTKernelToEmitC.cpp
 
   ADDITIONAL_HEADER_DIRS
-  ${PROJECT_SOURCE_DIR}/include/ttmlir/Conversion/TTKernelToEmitC
+  ${TT_D2M_SOURCE_DIR}/include/ttmlir/Conversion/TTKernelToEmitC
 
   DEPENDS
   TTMLIRConversionPassIncGen

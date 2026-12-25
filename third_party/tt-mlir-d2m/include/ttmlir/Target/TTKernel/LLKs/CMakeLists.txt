@@ -3,19 +3,19 @@ include(GenerateRawStringHeader)
 
 # Define the LLK header files to convert to hex
 set(LLK_HEADERS
-    ${CMAKE_SOURCE_DIR}/include/ttmlir/Target/TTKernel/LLKs/experimental_tilize_llks.h
-    ${CMAKE_SOURCE_DIR}/include/ttmlir/Target/TTKernel/LLKs/experimental_untilize_llks.h
-    ${CMAKE_SOURCE_DIR}/include/ttmlir/Target/TTKernel/LLKs/experimental_pack_untilize_llks.h
-    ${CMAKE_SOURCE_DIR}/include/ttmlir/Target/TTKernel/LLKs/experimental_invoke_sfpi_llks.h
-    ${CMAKE_SOURCE_DIR}/include/ttmlir/Target/TTKernel/LLKs/experimental_matmul_llks.h
-    ${CMAKE_SOURCE_DIR}/include/ttmlir/Target/TTKernel/LLKs/experimental_padding_llks.h
-    ${CMAKE_SOURCE_DIR}/include/ttmlir/Target/TTKernel/LLKs/experimental_coord_translation.h
-    ${CMAKE_SOURCE_DIR}/include/ttmlir/Target/TTKernel/LLKs/experimental_fabric_topology_info.h
-    ${CMAKE_SOURCE_DIR}/include/ttmlir/Target/TTKernel/LLKs/experimental_fabric_1d_routing.h
-    ${CMAKE_SOURCE_DIR}/include/ttmlir/Target/TTKernel/LLKs/experimental_fabric_2d_routing.h
-    ${CMAKE_SOURCE_DIR}/include/ttmlir/Target/TTKernel/LLKs/experimental_fabric_api.h
-    ${CMAKE_SOURCE_DIR}/include/ttmlir/Target/TTKernel/LLKs/experimental_reg_api.h
-    ${CMAKE_SOURCE_DIR}/include/ttmlir/Target/TTKernel/LLKs/experimental_semaphore.h
+    ${TT_D2M_SOURCE_DIR}/include/ttmlir/Target/TTKernel/LLKs/experimental_tilize_llks.h
+    ${TT_D2M_SOURCE_DIR}/include/ttmlir/Target/TTKernel/LLKs/experimental_untilize_llks.h
+    ${TT_D2M_SOURCE_DIR}/include/ttmlir/Target/TTKernel/LLKs/experimental_pack_untilize_llks.h
+    ${TT_D2M_SOURCE_DIR}/include/ttmlir/Target/TTKernel/LLKs/experimental_invoke_sfpi_llks.h
+    ${TT_D2M_SOURCE_DIR}/include/ttmlir/Target/TTKernel/LLKs/experimental_matmul_llks.h
+    ${TT_D2M_SOURCE_DIR}/include/ttmlir/Target/TTKernel/LLKs/experimental_padding_llks.h
+    ${TT_D2M_SOURCE_DIR}/include/ttmlir/Target/TTKernel/LLKs/experimental_coord_translation.h
+    ${TT_D2M_SOURCE_DIR}/include/ttmlir/Target/TTKernel/LLKs/experimental_fabric_topology_info.h
+    ${TT_D2M_SOURCE_DIR}/include/ttmlir/Target/TTKernel/LLKs/experimental_fabric_1d_routing.h
+    ${TT_D2M_SOURCE_DIR}/include/ttmlir/Target/TTKernel/LLKs/experimental_fabric_2d_routing.h
+    ${TT_D2M_SOURCE_DIR}/include/ttmlir/Target/TTKernel/LLKs/experimental_fabric_api.h
+    ${TT_D2M_SOURCE_DIR}/include/ttmlir/Target/TTKernel/LLKs/experimental_reg_api.h
+    ${TT_D2M_SOURCE_DIR}/include/ttmlir/Target/TTKernel/LLKs/experimental_semaphore.h
 )
 
 # Set the output directory for generated headers
@@ -32,7 +32,7 @@ foreach(llk_header ${LLK_HEADERS})
             -DINPUT_FILE=${llk_header}
             -DOUTPUT_FILE=${output_file}
             -DVARIABLE_NAME=${header_name}_generated
-            -P ${PROJECT_SOURCE_DIR}/cmake/modules/GenerateRawStringHeader.cmake
+            -P ${TT_D2M_SOURCE_DIR}/cmake/modules/GenerateRawStringHeader.cmake
         DEPENDS ${llk_header}
         COMMENT "Generating header ${header_name}_generated.h"
         VERBATIM

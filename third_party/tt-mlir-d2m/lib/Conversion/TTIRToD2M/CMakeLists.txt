@@ -1,4 +1,4 @@
-add_mlir_conversion_library(TTMLIRTTIRToD2M
+tt_d2m_add_library(TTMLIRTTIRToD2M
   TTIRToD2M.cpp
 
   DEPENDS

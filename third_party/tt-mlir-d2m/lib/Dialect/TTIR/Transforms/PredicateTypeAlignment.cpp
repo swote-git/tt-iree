@@ -5,8 +5,6 @@
 #include "ttmlir/Dialect/TTCore/IR/TTCoreOpsTypes.h"
 #include "ttmlir/Dialect/TTIR/IR/TTIROps.h"
 #include "ttmlir/Dialect/TTIR/Transforms/Passes.h"
-#include "ttmlir/Dialect/TTNN/IR/TTNNOpsAttrs.h"
-#include "ttmlir/Dialect/TTNN/Utils/Utils.h"
 
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
@@ -16,27 +14,13 @@ namespace mlir::tt::ttir {
 
 namespace {
 
-// Replace the element type of `tensorType`. When the tensor carries a TTNN
-// layout encoding, the encoding's memref element type is updated in lock-step
-// (preserving tile wrapping) so downstream passes that read it from the
-// layout do not see stale types.
+// Replace the element type of `tensorType`. tt-mlir also updates a TTNN
+// layout encoding here; tt-iree tensors never carry one.
 mlir::RankedTensorType
 buildTensorWithElementType(mlir::RankedTensorType tensorType,
                            mlir::Type newScalarElemType) {
-  auto encoding = tensorType.getEncoding();
-  auto ttnnLayout = mlir::dyn_cast_or_null<ttnn::TTNNLayoutAttr>(encoding);
-  if (!ttnnLayout) {
-    return mlir::RankedTensorType::get(tensorType.getShape(), newScalarElemType,
-                                       encoding);
-  }
-  mlir::Type newMemrefElemType = newScalarElemType;
-  if (auto tileType =
-          mlir::dyn_cast<ttcore::TileType>(ttnnLayout.getElementType())) {
-    newMemrefElemType =
-        ttcore::TileType::get(newScalarElemType, tileType.getShape());
-  }
-  return ttnn::utils::RankedTensorTypeFactory::create(tensorType,
-                                                      newMemrefElemType);
+  return mlir::RankedTensorType::get(tensorType.getShape(), newScalarElemType,
+                                     tensorType.getEncoding());
 }
 
 struct PropagateUnaryTensorManipulationResultElementTypePattern

@@ -285,8 +285,6 @@ void createD2MEmitCPipeline(OpPassManager &pm,
 void createD2MToTTMetalPipeline(OpPassManager &pm,
                                 const D2MPipelineOptions &options);
 
-void createD2MToTTNNPipeline(OpPassManager &pm,
-                             const D2MPipelineOptions &options);
 
 // End-to-end pipeline.
 void createTTIRToTTMetalPipeline(OpPassManager &pm,

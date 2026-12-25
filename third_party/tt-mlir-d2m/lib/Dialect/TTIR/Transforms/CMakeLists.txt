@@ -1,6 +1,5 @@
 add_subdirectory(EraseInverseOps)
-add_subdirectory(HoistCPUOps)
-add_mlir_dialect_library(MLIRTTIRTransforms
+tt_d2m_add_library(MLIRTTIRTransforms
         Broadcast.cpp
         ConsolidateStaticCacheUpdates.cpp
         CPUBooleanNarrowing.cpp
@@ -28,7 +27,7 @@ add_mlir_dialect_library(MLIRTTIRTransforms
         MultiDeviceTensorAnnotation.cpp
 
         ADDITIONAL_HEADER_DIRS
-        ${PROJECT_SOURCE_DIR}/include/ttmlir
+        ${TT_D2M_SOURCE_DIR}/include/ttmlir
 
         DEPENDS
         MLIRTTIROpsIncGen
@@ -37,6 +36,4 @@ add_mlir_dialect_library(MLIRTTIRTransforms
 
         LINK_LIBS PUBLIC
         MLIRTTIREraseInverseOps
-        MLIRTTIRHoistCPUOps
-        TTMLIRTTNNUtils
         )

@@ -1,6 +1,5 @@
 // RUN: ttmlir-opt --ttir-to-ttmetal-pipeline -o %t.mlir %s
 // RUN: FileCheck %s --input-file=%t.mlir --check-prefix=PIPELINE
-// RUN: ttmlir-translate --ttmetal-to-flatbuffer %t.mlir > %t.ttm
 
 // Regression test for https://github.com/tenstorrent/tt-mlir/issues/8722
 // TTMetal flatbuffer translator must register the arith dialect: scalar

@@ -4,16 +4,16 @@
 
 #include "ttmlir/Dialect/D2M/Pipelines/D2MPipelines.h"
 
+#include "ttmlir/Dialect/D2M/Pipelines/EmitCFormExpressions.h"
+
 #include "ttmlir/Conversion/Passes.h"
 #include "ttmlir/Dialect/D2M/Transforms/Passes.h"
 #include "ttmlir/Dialect/TTCore/Transforms/Passes.h"
-#include "ttmlir/Dialect/TTIR/Pipelines/TTIRPipelines.h"
 #include "ttmlir/Dialect/TTIR/Transforms/Passes.h"
 #include "ttmlir/Dialect/TTKernel/Transforms/Passes.h"
-#include "ttmlir/Transforms/Passes.h"
 
 #include "mlir/Conversion/AffineToStandard/AffineToStandard.h"
-#include "mlir/Dialect/Affine/Passes.h"
+#include "mlir/Dialect/Affine/Transforms/Passes.h"
 #include "mlir/Dialect/Arith/Transforms/Passes.h"
 #include "mlir/Dialect/Bufferization/Transforms/Passes.h"
 #include "mlir/Dialect/EmitC/Transforms/Passes.h"
@@ -22,6 +22,7 @@
 #include "mlir/Dialect/MemRef/Transforms/Passes.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/Passes.h"
+#include "llvm/Support/ErrorHandling.h"
 
 namespace mlir::tt::ttmetal {
 //===----------------------------------------------------------------------===//
@@ -305,13 +306,6 @@ void createD2MToTTMetalPipeline(OpPassManager &pm,
   pm.addPass(tt::createConvertD2MToTTMetalPass(d2mToTTMetalOptions));
 }
 
-void createD2MToTTNNPipeline(OpPassManager &pm,
-                             const D2MPipelineOptions &options) {
-  d2m::ConvertD2MToTTNNOptions d2mToTTNNOptions;
-  { d2mToTTNNOptions.mathFidelity = options.mathFidelity; }
-  pm.addPass(tt::createConvertD2MToTTNNPass(d2mToTTNNOptions));
-}
-
 // Adds the D2M→TTKernel conversion and TTKernel optimisation passes, but
 // intentionally stops short of EmitC lowering. Callers that need dispatch-level
 // D2M passes (e.g. ConvertD2MToTTMetalPass) to inspect TTKernel ops must run
@@ -341,7 +335,9 @@ void createD2MEmitCPipeline(OpPassManager &pm,
   funcPm.addPass(createConvertTTKernelToEmitC());
   funcPm.addPass(createCanonicalizerPassWithOptions(options));
   funcPm.addPass(createRemoveDeadEmitCExpressionsPass());
-  funcPm.addPass(mlir::emitc::createFormExpressionsPass());
+  // tt-iree: upstream form-expressions crashes on recurring operands with
+  // IREE v3.11's LLVM; see EmitCFormExpressions.cpp.
+  funcPm.addPass(createEmitCFormExpressionsPass());
 }
 
 void createD2MToTTKernelPipeline(OpPassManager &pm,
@@ -374,8 +370,8 @@ void createTTIRToTTMetalPipeline(OpPassManager &pm,
   // Create DeviceModule to wrap all ops.
   pm.addPass(ttcore::createTTCoreWrapDeviceModulePass());
 
-  // Hoist manually-tagged ops to CPU module.
-  pm.addPass(ttir::createCPUHoistManuallyTaggedOpsTransform());
+  // tt-iree: tt-mlir hoists manually tagged ops to a CPU module here and
+  // lowers that module to LLVM at the end. The CPU path is not vendored.
 
   OpPassManager &devicePm =
       pm.nest<ttcore::DeviceModuleOp>().nest<mlir::ModuleOp>();
@@ -389,10 +385,11 @@ void createTTIRToTTMetalPipeline(OpPassManager &pm,
   // lowered away by EmitC.
   createD2MToTTKernelPreEmitCPipeline(devicePm, options);
   if (options.ttnnMode) {
-    createD2MToTTNNPipeline(devicePm, options);
-  } else {
-    createD2MToTTMetalPipeline(devicePm, options);
+    // tt-iree: the D2M -> TTNN conversion is not vendored.
+    llvm::report_fatal_error(
+        "ttir-to-ttmetal-pipeline: ttnn-mode is not supported");
   }
+  createD2MToTTMetalPipeline(devicePm, options);
   // Hoist TTKernel init ops and insert profiler traces after the dispatch-level
   // conversion so ConvertD2MToTTMetalPass sees TTKernel ops in their original
   // loop structure (e.g. TypecastTileOp locality for BFP8 unpack-mode
@@ -412,12 +409,6 @@ void createTTIRToTTMetalPipeline(OpPassManager &pm,
     funcPm.addPass(ttkernel::createTTKernelInsertDeviceZoneScopes(passOpts));
   }
   createD2MEmitCPipeline(devicePm, options);
-
-  // Run pipeline for lowering the CPU module to LLVM.
-  OpPassManager &cpuPm = pm.nest<ttcore::CPUModuleOp>().nest<mlir::ModuleOp>();
-
-  ttir::SHLOAndTTIRToLLVMPipelineOptions cpuOptions;
-  ttir::createSHLOAndTTIRToLLVMPipeline(cpuPm, cpuOptions);
 }
 
 //===----------------------------------------------------------------------===//
@@ -452,9 +443,6 @@ void registerD2MPipelines() {
   mlir::PassPipelineRegistration<tt::ttmetal::D2MPipelineOptions>(
       "d2m-to-ttmetal-pipeline", "Convert D2M to TTMetal.",
       tt::ttmetal::createD2MToTTMetalPipeline);
-  mlir::PassPipelineRegistration<tt::ttmetal::D2MPipelineOptions>(
-      "d2m-to-ttnn-pipeline", "Convert D2M to TTNN.",
-      tt::ttmetal::createD2MToTTNNPipeline);
   mlir::PassPipelineRegistration<tt::ttmetal::D2MPipelineOptions>(
       "ttir-bufferization-pipeline",
       "Pipeline bufferizing ttir ops on tensors to ops on buffers (memrefs).",

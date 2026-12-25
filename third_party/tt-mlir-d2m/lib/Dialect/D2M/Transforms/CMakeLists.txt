@@ -1,4 +1,4 @@
-add_mlir_dialect_library(MLIRD2MTransforms
+tt_d2m_add_library(MLIRD2MTransforms
         Allocate.cpp
         BuildTopkChain.cpp
         DMAOptimizations.cpp
@@ -47,7 +47,7 @@ add_mlir_dialect_library(MLIRD2MTransforms
         NormalizeThreadArgs.cpp
 
         ADDITIONAL_HEADER_DIRS
-        ${PROJECT_SOURCE_DIR}/include/ttmlir
+        ${TT_D2M_SOURCE_DIR}/include/ttmlir
 
         DEPENDS
         MLIRD2MOpsIncGen

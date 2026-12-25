@@ -1,4 +1,4 @@
-add_mlir_dialect_library(MLIRTTKernelTransforms
+tt_d2m_add_library(MLIRTTKernelTransforms
         ControlDstSection.cpp
         DedupInits.cpp
         HoistInits.cpp

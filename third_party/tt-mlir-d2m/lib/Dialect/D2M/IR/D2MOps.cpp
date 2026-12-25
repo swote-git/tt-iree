@@ -13,7 +13,7 @@
 #include "ttmlir/Dialect/D2M/Utils/VirtualGrid.h"
 #include "ttmlir/Dialect/TTCore/IR/TTCoreOpsTypes.h"
 #include "ttmlir/Dialect/TTCore/IR/Utils.h"
-#include "ttmlir/Dialect/TTNN/IR/TTNNOpsAttrs.h"
+#include "ttmlir/Dialect/TTCore/Utils/TTNNInterop.h"
 #include "ttmlir/Utils.h"
 
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
@@ -200,8 +200,7 @@ mlir::LogicalResult d2m::EmptyOp::bufferize(
   // Don't bufferize if tensor has a ttnn_layout; lowering to ttnn generic.
   if (options.allowUnknownOps) {
     auto encoding = getResult().getType().getEncoding();
-    if (encoding && (mlir::isa<ttnn::TTNNLayoutAttr>(encoding) ||
-                     mlir::isa<ttnn::TTNNNDLayoutAttr>(encoding))) {
+    if (encoding && ttcore::isTTNNLayout(encoding)) {
       return success();
     }
   }

@@ -1,11 +1,11 @@
-add_mlir_dialect_library(MLIRTTCoreDialect
+tt_d2m_add_library(MLIRTTCoreDialect
         TTCoreDialect.cpp
         TTCoreOps.cpp
         TTCoreOpsTypes.cpp
         Utils.cpp
 
         ADDITIONAL_HEADER_DIRS
-        ${PROJECT_SOURCE_DIR}/include/ttmlir
+        ${TT_D2M_SOURCE_DIR}/include/ttmlir
 
         DEPENDS
         MLIRTTCoreOpsIncGen

@@ -1,4 +1,4 @@
-add_mlir_dialect_library(MLIRD2MDialect
+tt_d2m_add_library(MLIRD2MDialect
         D2MDialect.cpp
         D2MOps.cpp
         D2MOpsTypes.cpp
@@ -8,7 +8,7 @@ add_mlir_dialect_library(MLIRD2MDialect
         D2MTraits.cpp
 
         ADDITIONAL_HEADER_DIRS
-        ${PROJECT_SOURCE_DIR}/include/ttmlir
+        ${TT_D2M_SOURCE_DIR}/include/ttmlir
 
         DEPENDS
         MLIRD2MOpsIncGen
