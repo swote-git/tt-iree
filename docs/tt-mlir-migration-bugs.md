@@ -45,10 +45,12 @@ It covers tt-mlir, tt-metal, the LLVM/MLIR that IREE pins, and tt-iree itself.
 | [P2](#p2-matmul-stores-its-output-every-k-block) | D2M matmul | 7x slower matmul | Fixed (fork, opt-in) |
 | [P3](#p3-dma-scheduling-by-op-count) | D2MScheduleDMA | serialized K pipeline | Fixed (fork) |
 | [P4](#p4-fusion-gaps) | D2M fusion | extra programs | Open |
+| [P5](#p5-last-dim-reductions-use-few-cores) | D2M grid selection | slow reductions | Open |
 | [M1](#m1-sharded-buffer-sized-from-the-legacy-shard-spec) | tt-metal buffers | buffers overlap | Worked around (runtime) |
 | [M2](#m2-device-profiler-launch-cap) | tt-metal profiler | broken profile, hang | Avoided (profile in chunks) |
 | [T1](#t1-hal-map-reads-and-writes-the-whole-allocation) | tt-iree HAL buffer | 0.1-2.2 s per transfer | Avoided (device staging) |
 | [T2](#t2-programs-rebuilt-on-every-dispatch) | tt-iree D2M executor | 16.6 s encoder layer | Fixed |
+| [T3](#t3-device-staging-moves-64-byte-pages) | tt-iree D2M staging | 39% of BERT device time | Open |
 | [R1](#r1-tt-mlir-runtimes-used-for-comparison) | tt-mlir runtimes | misleading timings | Noted |
 
 ## Wrong results
@@ -216,6 +218,9 @@ It covers tt-mlir, tt-metal, the LLVM/MLIR that IREE pins, and tt-iree itself.
 - **Cause:** the D2M matmul `remote_store`s its output after every K block, and only the last store is read.
 - **Status:** fixed on fork branch `d2m-matmul-epilogue-fusion` (`d2m-sink-reduction-epilogue`, option
   `enable-reduction-store-sinking`, off by default): 411 µs. *Upstream candidate.*
+- tt-iree's default `--iree-tenstorrent-d2m-pipeline-options` does not turn it on. With it, BERT-base (12 layers) goes from
+  24.8 to 19.1 ms with bitwise-identical output, and its matmul programs take half the time
+  (`reports/2026-12-26/d2m-profile-ko.md`).
 
 ### P3. DMA scheduling by op count
 - **Symptom:** the B read and the output write could land on the same data-movement thread and serialize the K pipeline.
@@ -230,6 +235,12 @@ It covers tt-mlir, tt-metal, the LLVM/MLIR that IREE pins, and tt-iree itself.
   residual add cannot fuse.
 - **Status:** open.
 - **Evidence:** `reports/2026-11-26/matmul-epilogue-fusion-ko.md`.
+
+### P5. Last-dim reductions use few cores
+- **Symptom:** each of BERT's two layernorm reductions over 768 for 128 rows takes 24 µs on 4 cores, 1.2 ms per BERT-base run.
+- **Cause:** the grid splits only the parallel dim (4 tile rows). The 24-tile reduction dim is not split across cores.
+- **Status:** open.
+- **Evidence:** `reports/2026-12-26/d2m-profile-ko.md`.
 
 ## tt-metal (v0.75)
 
@@ -263,6 +274,15 @@ It covers tt-mlir, tt-metal, the LLVM/MLIR that IREE pins, and tt-iree itself.
 - **Cause:** the first D2M executor created every Program, kernel, CB and DRAM buffer on every dispatch.
 - **Status:** fixed (4ab0614, per-export program cache). With device staging and resident constants, BERT-base (12 layers)
   runs in 24.9 ms.
+
+### T3. Device staging moves 64-byte pages
+- **Symptom:** stage-in and stage-out programs take 39% of BERT's device time with store sinking on (7.2 of 18.2 ms):
+  552 programs per run at 9.5-18.5 GB/s.
+- **Cause:** D2M's row-major DRAM buffers have one shard row per page (64 B for a 128x768 bf16 activation, 192 B for a
+  768x768 weight). The stage kernel moves one page per NOC transfer, so each core issues dozens of 64-byte transfers and is
+  latency-bound.
+- **Status:** open. Candidates: coalesce whole HAL pages and shard runs in the stage kernel, or give D2M dispatches a
+  boundary layout that needs no staging.
 
 ## Tools used for comparison
 
