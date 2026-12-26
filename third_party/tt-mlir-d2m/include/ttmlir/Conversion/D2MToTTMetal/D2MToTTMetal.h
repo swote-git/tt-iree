@@ -21,6 +21,16 @@ namespace mlir::tt::d2m {
 
 } // namespace mlir::tt::d2m
 
+namespace mlir::tt::ttmetal {
+
+// tt-iree: discardable DenseI64ArrayAttr on ttmetal.enqueue_program. It lists
+// the args the program writes (the d2m.generic outputs), by index into the
+// program's args. A missing attribute means the written args are unknown.
+inline constexpr llvm::StringLiteral kOutputArgsAttrName =
+    "ttmetal.output_args";
+
+} // namespace mlir::tt::ttmetal
+
 namespace mlir::tt {
 
 void populateD2MToTTMetalPatterns(

@@ -74,6 +74,11 @@ The git history of this directory is the authoritative list.
 - Dropped the `ttmlir-translate --ttmetal-to-flatbuffer` RUN line from 25 tests.
 - Added `test/ttmlir/Dialect/D2M/tt-iree/`.
 
+**Metadata for tt-iree's runtime**
+- D2MToTTMetal sets `ttmetal.output_args` on each `ttmetal.enqueue_program`: the indices of the args the program writes (the
+  `d2m.generic` outputs), remapped when spatial regions merge. tt-iree serializes it as `D2MProgramDef.written_args`, so its
+  runtime knows which buffers a program only reads. Lit test `test/ttmlir/Dialect/D2M/tt-iree/d2m_to_ttmetal_output_args.mlir`.
+
 **Fixes (wrong results on the device)**
 - DST register access: a CB tile read by several compute ops is loaded once per consumer (`splitSharedCBLoads`). Before, an in-place
   op overwrote the shared DST slice, and `silu(x) * y` returned `y`.

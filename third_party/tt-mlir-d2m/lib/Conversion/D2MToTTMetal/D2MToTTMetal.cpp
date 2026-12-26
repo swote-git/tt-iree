@@ -26,6 +26,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/TypeSwitch.h"
 
 #include <cstdint>
@@ -282,8 +283,15 @@ public:
     if (fabricConfig) {
       fabricConnectionConfigs = rewriter.getArrayAttr({fabricConfig});
     }
-    rewriter.replaceOpWithNewOp<ttmetal::EnqueueProgramOp>(
+    // The generic writes its outputs. They follow the inputs in `args`.
+    SmallVector<int64_t> outputArgs;
+    for (unsigned i = op.getInputs().size(); i < ioSize; ++i) {
+      outputArgs.push_back(argMapping[i]);
+    }
+    auto enqueue = rewriter.replaceOpWithNewOp<ttmetal::EnqueueProgramOp>(
         op, args, cbs, cbPorts, kernelConfigs, fabricConnectionConfigs);
+    enqueue->setAttr(ttmetal::kOutputArgsAttrName,
+                     rewriter.getDenseI64ArrayAttr(outputArgs));
     return success();
   };
 
@@ -661,6 +669,9 @@ public:
     SmallVector<Attribute> mergedFabricConfigs;
     SmallVector<Operation *> preEnqueueOps;
     SmallVector<Operation *> postEnqueueOps;
+    // Written args of the merged program; unknown if a region's are.
+    llvm::SmallSetVector<int64_t, 8> mergedOutputArgs;
+    bool outputArgsKnown = true;
 
     for (Region &region : op.getRegions()) {
       FailureOr<ttmetal::EnqueueProgramOp> maybeEnqueue =
@@ -671,6 +682,20 @@ public:
       }
       ttmetal::EnqueueProgramOp enqueueProgram = *maybeEnqueue;
       remapTable.addEnqueueArgs(enqueueProgram);
+      if (auto outputArgs = enqueueProgram->getAttrOfType<DenseI64ArrayAttr>(
+              ttmetal::kOutputArgsAttrName)) {
+        for (int64_t local : outputArgs.asArrayRef()) {
+          std::optional<size_t> unified =
+              remapTable.lookupIO(enqueueProgram, static_cast<size_t>(local));
+          if (!unified) {
+            outputArgsKnown = false;
+            break;
+          }
+          mergedOutputArgs.insert(static_cast<int64_t>(*unified));
+        }
+      } else {
+        outputArgsKnown = false;
+      }
 
       const size_t mergedCbSlotBase = mergedCbs.size();
       llvm::append_range(mergedCbs, enqueueProgram.getCbs());
@@ -711,9 +736,16 @@ public:
         mergedFabricConfigs.empty()
             ? nullptr
             : rewriter.getArrayAttr(mergedFabricConfigs);
-    rewriter.create<ttmetal::EnqueueProgramOp>(
+    auto merged = rewriter.create<ttmetal::EnqueueProgramOp>(
         op.getLoc(), remapTable.getUnifiedArgs(), mergedCbs, mergedCbPorts,
         rewriter.getArrayAttr(mergedKernelConfigs), fabricConnectionConfigs);
+    if (outputArgsKnown) {
+      SmallVector<int64_t> outputArgs(mergedOutputArgs.begin(),
+                                      mergedOutputArgs.end());
+      llvm::sort(outputArgs);
+      merged->setAttr(ttmetal::kOutputArgsAttrName,
+                      rewriter.getDenseI64ArrayAttr(outputArgs));
+    }
 
     for (Operation *operation : postEnqueueOps) {
       rewriter.moveOpBefore(operation, op);
