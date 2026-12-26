@@ -87,8 +87,9 @@ The git history of this directory is the authoritative list.
 
 ## Known issues, worked around in tt-iree
 
-tt-iree's D2M adapter (`compiler/plugins/target/tenstorrent/TenstorrentD2M.cpp`) rewrites dispatches around these issues before
-`ttir-to-ttmetal-pipeline`. This directory is unchanged for them.
+[docs/tt-mlir-migration-bugs.md](../../docs/tt-mlir-migration-bugs.md) lists every defect found while moving to D2M, with its
+status. The ones below are still in this directory's code. tt-iree's D2M adapter
+(`compiler/plugins/target/tenstorrent/TenstorrentD2M.cpp`) rewrites dispatches around them before `ttir-to-ttmetal-pipeline`.
 
 - **Grid selection, transposed-B contraction.**
   - For a matmul with B indexed `(..., n, k)` and N wider than the grid has rows (more than 10 tiles on a P100A), grid
