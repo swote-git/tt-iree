@@ -46,6 +46,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -140,6 +141,8 @@ struct D2MStage {
 
 struct D2MProgramListState {
   std::mutex mutex;
+  // The export's kernel name, for profile rows.
+  std::string export_name;
   // True once every command of the list ran successfully: the vectors below
   // then hold everything later dispatches need.
   bool ready = false;

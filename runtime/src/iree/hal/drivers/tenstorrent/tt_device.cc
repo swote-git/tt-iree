@@ -3713,6 +3713,10 @@ static iree_status_t iree_hal_tt_make_profile_record(
     auto kind = params->bf16_native.operation_kind;
     record.op_type = kind < 8 ? types[kind] : "UNKNOWN";
   }
+  // Its programs get rows of their own (D2M_* op types) under the device
+  // profiler; this row carries the dispatch's host time.
+  if (params->dispatch_kind == TT_IREE_TTEX_DISPATCH_KIND_D2M_PROGRAM_LIST)
+    record.op_type = "D2M_DISPATCH";
   record.builtin_program = params->builtin_program;
   record.dispatch_kind = params->dispatch_kind;
   record.host_start_ns = host_start_ns;

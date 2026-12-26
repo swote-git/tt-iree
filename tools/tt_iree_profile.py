@@ -16,6 +16,12 @@ Outputs in --output:
   report.txt            op, RISC and phase summary and the slowest dispatches
   trace.json            Chrome trace for ui.perfetto.dev
 
+D2M dispatches (TTEX v23) run several programs. Each enqueued program gets a
+host row of its own, with op type D2M_<kind> (STAGE_IN, TILIZE, MATMUL, ...,
+from its compute kernels) and op code <export>#<command index, or input/output
+ordinal for stages>, before the D2M_DISPATCH row that carries the dispatch's
+host time.
+
 Timing definitions:
   - Cycle counters are per core, so only same-core differences are exact.
   - DEVICE KERNEL DURATION is the longest single *-KERNEL zone of a dispatch

@@ -940,10 +940,9 @@ void BuildStageProgram(distributed::MeshDevice *mesh, D2MStage &stage,
 }
 
 // Points the stage program at `ref` and the device buffer at
-// `device_address` and enqueues it.
-iree_status_t EnqueueStage(distributed::MeshCommandQueue *cq, D2MStage &stage,
-                           const iree_hal_buffer_ref_t &ref,
-                           uint32_t device_address) {
+// `device_address`.
+iree_status_t PointStage(D2MStage &stage, const iree_hal_buffer_ref_t &ref,
+                         uint32_t device_address) {
   tt::tt_metal::Buffer *handle = iree_hal_tt_buffer_handle(ref.buffer);
   if (!handle || handle->page_size() != kD2MStageHalPageBytes ||
       handle->buffer_type() != metal::BufferType::DRAM)
@@ -960,8 +959,39 @@ iree_status_t EnqueueStage(distributed::MeshCommandQueue *cq, D2MStage &stage,
   common[0] = base;
   common[1] = offset;
   common[2] = device_address;
-  distributed::EnqueueMeshWorkload(*cq, *stage.workload, /*blocking=*/false);
   return iree_ok_status();
+}
+
+// Kind of a list program for the device profile, from its compute kernels.
+const char *ProgramClass(tt_d2m_ns(D2MProgramDef_table_t) program) {
+  auto kernels = tt_d2m_ns(D2MProgramDef_kernels(program));
+  bool compute = false;
+  std::string sources;
+  for (size_t k = 0; k < tt_d2m_ns(D2MKernelDef_vec_len(kernels)); ++k) {
+    auto kernel = tt_d2m_ns(D2MKernelDef_vec_at(kernels, k));
+    if (tt_d2m_ns(D2MKernelDef_type(kernel)) !=
+        tt_d2m_ns(D2MKernelType_COMPUTE))
+      continue;
+    compute = true;
+    if (const char *source = tt_d2m_ns(D2MKernelDef_source(kernel)))
+      sources += source;
+  }
+  if (!compute)
+    return "D2M_DATAMOVE";
+  auto has = [&](const char *name) {
+    return sources.find(name) != std::string::npos;
+  };
+  if (has("matmul_tiles") || has("matmul_block"))
+    return "D2M_MATMUL";
+  if (has("reduce_tile"))
+    return "D2M_REDUCE";
+  if (has("transpose_wh_tile"))
+    return "D2M_TRANSPOSE";
+  if (has("untilize_block"))
+    return "D2M_UNTILIZE";
+  if (has("tilize_block"))
+    return "D2M_TILIZE";
+  return "D2M_ELTWISE";
 }
 
 //===----------------------------------------------------------------------===//
@@ -1415,6 +1445,31 @@ static iree_status_t iree_hal_tt_run_d2m_program_list(
   std::vector<distributed::MeshBuffer *> subst;
   uint32_t groups_resident = 0, groups_made = 0;
 
+  // With tt-metal's device profiler on, every enqueued program gets its own
+  // run id and a host profile row naming the export, command and kind, so the
+  // device zones of each program can be told apart (tools/tt_iree_profile.py).
+  const bool device_profile = iree::hal::tenstorrent::DeviceProfilerEnabled();
+  auto enqueue = [&](distributed::MeshWorkload &workload, const char *kind,
+                     size_t index) -> iree_status_t {
+    if (device_profile) {
+      auto &program = workload.get_programs().begin()->second;
+      program.set_runtime_id(iree::hal::tenstorrent::NextProgramRuntimeId());
+      if (device->runtime_profiler.enabled()) {
+        iree::hal::tenstorrent::RuntimeProfileRecord record;
+        record.op_code = state->export_name + "#" + std::to_string(index);
+        record.op_type = kind;
+        record.execution_domain = "device_native";
+        record.dispatch_kind = TT_IREE_TTEX_DISPATCH_KIND_D2M_PROGRAM_LIST;
+        record.host_start_ns = record.host_end_ns =
+            iree::hal::tenstorrent::RuntimeProfiler::NowNs();
+        record.stages.device_run_id = program.get_runtime_id();
+        IREE_RETURN_IF_ERROR(device->runtime_profiler.Record(std::move(record)));
+      }
+    }
+    distributed::EnqueueMeshWorkload(*cq, workload, /*blocking=*/false);
+    return iree_ok_status();
+  };
+
   auto enqueue_stage = [&](D2MStage &stage,
                            const tt_d2m_ns(D2MBindingRef_t) *binding)
       -> iree_status_t {
@@ -1429,7 +1484,10 @@ static iree_status_t iree_hal_tt_run_d2m_program_list(
         !subst.empty() && subst[stage.device_buffer]
             ? subst[stage.device_buffer]
             : dev[stage.device_buffer].get();
-    return EnqueueStage(cq, stage, ref, static_cast<uint32_t>(target->address()));
+    IREE_RETURN_IF_ERROR(
+        PointStage(stage, ref, static_cast<uint32_t>(target->address())));
+    return enqueue(*stage.workload, stage.out ? "D2M_STAGE_OUT" : "D2M_STAGE_IN",
+                   stage.ordinal);
   };
 
   // Finds the fold plan for this dispatch's immutable inputs and, per group,
@@ -1643,7 +1701,12 @@ static iree_status_t iree_hal_tt_run_d2m_program_list(
         if (!state->patchable.empty())
           PatchAddresses(*workload, state->address_slots[c], state->patchable,
                          subst, dev);
-        distributed::EnqueueMeshWorkload(*cq, *workload, /*blocking=*/false);
+        IREE_RETURN_IF_ERROR(enqueue(
+            *workload,
+            device_profile ? ProgramClass(tt_d2m_ns(D2MProgramDef_vec_at(
+                                 programs, command->program)))
+                           : "",
+            c));
         break;
       }
       case tt_d2m_ns(D2MCommandType_FINISH):
@@ -1665,10 +1728,13 @@ static iree_status_t iree_hal_tt_run_d2m_program_list(
           stage, tt_d2m_ns(D2MBindingRef_vec_at(output_bindings,
                                                 stage.ordinal))));
     }
-    if (wait)
+    if (wait) {
       distributed::Finish(*cq);
-    else
+      if (device_profile)
+        iree::hal::tenstorrent::ReadDeviceProfiler(mesh);
+    } else {
       inflight->pending = true;
+    }
   } catch (const std::exception &e) {
     return iree_make_status(IREE_STATUS_INTERNAL, "D2M dispatch failed: %s",
                             e.what());
@@ -1744,6 +1810,9 @@ static iree_status_t iree_hal_tt_execute_d2m_program_list(
     nonblocking = false;
   }
   std::lock_guard<std::mutex> lock(state->mutex);
+  if (state->export_name.empty() && params->kernel_name.data)
+    state->export_name.assign(params->kernel_name.data,
+                              params->kernel_name.size);
   iree_status_t status = iree_hal_tt_run_d2m_program_list(
       device, list, cmd, binding_table, state.get(), inflight, nonblocking);
   if (!iree_status_is_ok(status)) {
