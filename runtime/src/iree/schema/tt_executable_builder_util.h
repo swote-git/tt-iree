@@ -449,6 +449,11 @@ typedef struct tt_iree_ttex_d2m_program_desc_t {
   const uint32_t *args;
   // arg_count initial values of local semaphore args, or NULL without any.
   const uint32_t *semaphore_initial_values;
+  // Indices into args of the written buffers. Emitted only when
+  // written_args_known is set.
+  bool written_args_known;
+  iree_host_size_t written_arg_count;
+  const uint32_t *written_args;
   iree_host_size_t cb_count;
   const uint32_t *cb_ports;
   const uint32_t *cb_buffers;

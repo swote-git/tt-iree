@@ -304,6 +304,14 @@ static iree_status_t tt_iree_validate_d2m_program_list(
         return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                                 "D2M program %zu arg %zu names no buffer", i,
                                 j);
+    for (iree_host_size_t j = 0;
+         program.written_args_known && j < program.written_arg_count; ++j)
+      if (program.written_args[j] >= program.arg_count ||
+          program.args[program.written_args[j]] == TT_IREE_TTEX_D2M_NO_BUFFER)
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "D2M program %zu written arg %zu names no "
+                                "buffer arg",
+                                i, j);
     for (iree_host_size_t j = 0; j < program.cb_count; ++j)
       if (!check_buffer(program.cb_buffers[j]))
         return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
@@ -360,7 +368,12 @@ static ns(D2MProgramListDef_ref_t) tt_iree_build_d2m_program_list(
     if (program.semaphore_initial_values)
       semaphores = flatbuffers_uint32_vec_create(
           builder, program.semaphore_initial_values, program.arg_count);
-    // flatcc's _create rejects a null offset, and semaphores are optional.
+    flatbuffers_uint32_vec_ref_t written = 0;
+    if (program.written_args_known)
+      written = flatbuffers_uint32_vec_create(builder, program.written_args,
+                                              program.written_arg_count);
+    // flatcc's _create rejects a null offset, and semaphores and written args
+    // are optional.
     ns(D2MProgramDef_start(builder));
     ns(D2MProgramDef_args_add(builder, args));
     ns(D2MProgramDef_cb_ports_add(builder, ports));
@@ -368,6 +381,8 @@ static ns(D2MProgramListDef_ref_t) tt_iree_build_d2m_program_list(
     ns(D2MProgramDef_kernels_add(builder, kernel_vec));
     if (semaphores)
       ns(D2MProgramDef_semaphore_initial_values_add(builder, semaphores));
+    if (written)
+      ns(D2MProgramDef_written_args_add(builder, written));
     programs[i] = ns(D2MProgramDef_end(builder));
     if (!programs[i])
       return 0;

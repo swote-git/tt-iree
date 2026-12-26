@@ -462,6 +462,10 @@ table D2MProgramDef {
   // runtime, every LOCAL_SEMAPHORE kernel argument creates its own semaphore
   // on the kernel's cores.
   semaphore_initial_values:[uint32];
+  // Indices into `args` of the buffers the program writes (its d2m.generic
+  // outputs); the other buffer args are only read. Absent when unknown: the
+  // program may then write any of its buffers.
+  written_args:[uint32];
 }
 
 enum D2MCommandType : uint8 {

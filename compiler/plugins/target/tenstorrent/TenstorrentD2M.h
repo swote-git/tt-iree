@@ -105,6 +105,8 @@ struct D2MProgram {
   std::vector<uint32_t> args;
   // Per arg; empty when the program has no local semaphores.
   std::vector<uint32_t> semaphoreInitialValues;
+  // Indices into args of the buffers the program writes, when known.
+  std::optional<std::vector<uint32_t>> writtenArgs;
   std::vector<uint32_t> cbPorts;
   std::vector<uint32_t> cbBuffers;
   std::vector<D2MKernel> kernels;

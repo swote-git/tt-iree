@@ -19,6 +19,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/SymbolTable.h"
 
+#include "ttmlir/Conversion/D2MToTTMetal/D2MToTTMetal.h"
 #include "ttmlir/Dialect/D2M/Utils/VirtualGrid.h"
 #include "ttmlir/Dialect/TTCore/IR/TTCore.h"
 #include "ttmlir/Dialect/TTCore/IR/TTCoreOps.h"
@@ -762,6 +763,19 @@ LogicalResult serializeD2MTTMetalModule(ModuleOp root, D2MDispatch &out) {
         program.semaphoreInitialValues.assign(semaphoreInitialValues.begin(),
                                               semaphoreInitialValues.end());
       }
+      if (auto outputArgs = enqueue->getAttrOfType<DenseI64ArrayAttr>(
+              ttmetal::kOutputArgsAttrName)) {
+        std::vector<uint32_t> written;
+        for (int64_t arg : outputArgs.asArrayRef()) {
+          if (arg < 0 || static_cast<size_t>(arg) >= program.args.size() ||
+              program.args[arg] == TT_IREE_TTEX_D2M_NO_BUFFER) {
+            return op.emitError("D2M: output arg ")
+                   << arg << " is not a buffer arg";
+          }
+          written.push_back(static_cast<uint32_t>(arg));
+        }
+        program.writtenArgs = std::move(written);
+      }
       for (auto [port, cb] :
            llvm::zip(enqueue.getCbPorts(), enqueue.getCbs())) {
         FailureOr<uint32_t> index = lookup(&op, cb);
@@ -888,6 +902,11 @@ void buildD2MDispatchDesc(const D2MDispatch &dispatch, D2MDispatchDesc &out) {
     desc.semaphore_initial_values = program.semaphoreInitialValues.empty()
                                         ? nullptr
                                         : program.semaphoreInitialValues.data();
+    desc.written_args_known = program.writtenArgs.has_value();
+    desc.written_arg_count =
+        program.writtenArgs ? program.writtenArgs->size() : 0;
+    desc.written_args = program.writtenArgs ? program.writtenArgs->data()
+                                            : nullptr;
     desc.cb_count = program.cbPorts.size();
     desc.cb_ports = program.cbPorts.data();
     desc.cb_buffers = program.cbBuffers.data();
