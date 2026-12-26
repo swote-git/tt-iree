@@ -20,10 +20,14 @@
 // A dispatch with host staging runs to completion; a device-only one may
 // return with its programs queued. Its device buffers and programs stay in the
 // export's D2MProgramListState for later dispatches (tt_d2m_program_cache.h).
+// Inputs bound to immutable HAL buffers can stay resident: the programs that
+// only read them run once per binding, and later dispatches use their results
+// (BuildFoldPlan; "Resident constants" in tt_d2m_program_cache.h).
 //
 // TT_IREE_D2M_LOG=1 prints every device buffer a dispatch creates (actual and
-// compiler address, size, per-bank footprint). TT_IREE_D2M_TIMING=1 prints the
-// host time of each dispatch by phase.
+// compiler address, size, per-bank footprint), each fold plan and each
+// resident entry. TT_IREE_D2M_TIMING=1 prints the host time of each dispatch
+// by phase and its resident groups.
 
 namespace {
 namespace tt_d2m {
@@ -269,10 +273,11 @@ iree_status_t OperandBuffer(const ProgramArgs &ctx, uint32_t index,
 // compiler emits for tt-iree (CB ports, buffer addresses, tensor accessors,
 // local semaphores). Like tt-mlir's runtime, every local semaphore argument
 // creates a semaphore on `cores`.
-iree_status_t ResolveArgs(const ProgramArgs &ctx,
-                          tt_d2m_ns(D2MKernelArg_vec_t) args, bool compile_time,
-                          const metal::CoreRangeSet &cores,
-                          std::vector<uint32_t> *out) {
+iree_status_t ResolveArgs(
+    const ProgramArgs &ctx, tt_d2m_ns(D2MKernelArg_vec_t) args,
+    bool compile_time, const metal::CoreRangeSet &cores,
+    std::vector<uint32_t> *out,
+    std::vector<std::pair<uint32_t, uint32_t>> *address_slots = nullptr) {
   auto cb_ports = tt_d2m_ns(D2MProgramDef_cb_ports(ctx.program));
   auto operands = tt_d2m_ns(D2MProgramDef_args(ctx.program));
   auto semaphores =
@@ -289,6 +294,9 @@ iree_status_t ResolveArgs(const ProgramArgs &ctx,
     case tt_d2m_ns(D2MKernelArgType_BUFFER_ADDRESS): {
       distributed::MeshBuffer *buffer = nullptr;
       IREE_RETURN_IF_ERROR(OperandBuffer(ctx, index, &buffer));
+      if (address_slots)
+        address_slots->emplace_back(static_cast<uint32_t>(out->size()),
+                                    flatbuffers_uint32_vec_at(operands, index));
       out->push_back(static_cast<uint32_t>(buffer->address()));
       break;
     }
@@ -324,11 +332,13 @@ iree_status_t ResolveArgs(const ProgramArgs &ctx,
 }
 
 // tt-mlir MCQExecutor::execute(EnqueueProgramCommand), single device.
+// `out_slots` gets the buffer-address runtime arguments of each kernel.
 iree_status_t BuildProgram(
     tt_d2m_ns(D2MProgramDef_table_t) program_def,
     tt_d2m_ns(D2MBufferDef_vec_t) buffer_defs,
     const std::vector<std::shared_ptr<distributed::MeshBuffer>> &device,
-    metal::Program *out_program) {
+    metal::Program *out_program,
+    std::vector<iree::hal::tenstorrent::D2MAddressSlots> *out_slots) {
   metal::Program program = metal::CreateProgram();
   ProgramArgs ctx{program_def, &device, &program};
   auto kernels = tt_d2m_ns(D2MProgramDef_kernels(program_def));
@@ -337,13 +347,15 @@ iree_status_t BuildProgram(
     metal::CoreRangeSet cores =
         ToCoreRangeSet(tt_d2m_ns(D2MKernelDef_core_ranges(kernel)));
     std::vector<uint32_t> ct, crt, rt;
+    iree::hal::tenstorrent::D2MAddressSlots slots;
     IREE_RETURN_IF_ERROR(ResolveArgs(ctx, tt_d2m_ns(D2MKernelDef_ct_args(kernel)),
                                      /*compile_time=*/true, cores, &ct));
     IREE_RETURN_IF_ERROR(
         ResolveArgs(ctx, tt_d2m_ns(D2MKernelDef_common_rt_args(kernel)),
-                    /*compile_time=*/false, cores, &crt));
+                    /*compile_time=*/false, cores, &crt, &slots.common));
     IREE_RETURN_IF_ERROR(ResolveArgs(ctx, tt_d2m_ns(D2MKernelDef_rt_args(kernel)),
-                                     /*compile_time=*/false, cores, &rt));
+                                     /*compile_time=*/false, cores, &rt,
+                                     &slots.rt));
     std::variant<metal::DataMovementConfig, metal::ComputeConfig> config;
     if (tt_d2m_ns(D2MKernelDef_type(kernel)) ==
         tt_d2m_ns(D2MKernelType_DATA_MOVEMENT)) {
@@ -379,6 +391,15 @@ iree_status_t BuildProgram(
         program, source ? source : "", cores, config);
     metal::SetCommonRuntimeArgs(program, handle, crt);
     metal::SetRuntimeArgs(program, handle, cores, rt);
+    if (out_slots && (!slots.common.empty() || !slots.rt.empty())) {
+      slots.kernel = handle;
+      if (!slots.rt.empty())
+        for (const metal::CoreRange &range : cores.ranges())
+          for (auto y = range.start_coord.y; y <= range.end_coord.y; ++y)
+            for (auto x = range.start_coord.x; x <= range.end_coord.x; ++x)
+              slots.cores.emplace_back(x, y);
+      out_slots->push_back(std::move(slots));
+    }
   }
 
   auto cb_ports = tt_d2m_ns(D2MProgramDef_cb_ports(program_def));
@@ -918,9 +939,11 @@ void BuildStageProgram(distributed::MeshDevice *mesh, D2MStage &stage,
                               std::move(program));
 }
 
-// Points the stage program at `ref` and enqueues it.
+// Points the stage program at `ref` and the device buffer at
+// `device_address` and enqueues it.
 iree_status_t EnqueueStage(distributed::MeshCommandQueue *cq, D2MStage &stage,
-                           const iree_hal_buffer_ref_t &ref) {
+                           const iree_hal_buffer_ref_t &ref,
+                           uint32_t device_address) {
   tt::tt_metal::Buffer *handle = iree_hal_tt_buffer_handle(ref.buffer);
   if (!handle || handle->page_size() != kD2MStageHalPageBytes ||
       handle->buffer_type() != metal::BufferType::DRAM)
@@ -936,8 +959,348 @@ iree_status_t EnqueueStage(distributed::MeshCommandQueue *cq, D2MStage &stage,
   auto &common = metal::GetCommonRuntimeArgs(program, stage.kernel);
   common[0] = base;
   common[1] = offset;
+  common[2] = device_address;
   distributed::EnqueueMeshWorkload(*cq, *stage.workload, /*blocking=*/false);
   return iree_ok_status();
+}
+
+//===----------------------------------------------------------------------===//
+// Resident constants (tt_d2m_program_cache.h)
+//===----------------------------------------------------------------------===//
+
+using iree::hal::tenstorrent::D2MAddressSlots;
+using iree::hal::tenstorrent::D2MFoldGroup;
+using iree::hal::tenstorrent::D2MFoldPlan;
+using iree::hal::tenstorrent::D2MResidentEntry;
+
+bool ImmutableBinding(const iree_hal_buffer_ref_t &ref) {
+  iree_hal_buffer_t *allocated = iree_hal_buffer_allocated_buffer(ref.buffer);
+  return allocated &&
+         iree_all_bits_set(iree_hal_buffer_allowed_usage(allocated),
+                           IREE_HAL_BUFFER_USAGE_SHARING_IMMUTABLE);
+}
+
+// Buffer args of a program by access. A program without written_args may
+// write any of them.
+struct ProgramBuffers {
+  bool known = false;
+  std::vector<uint32_t> reads;
+  std::vector<uint32_t> writes;
+  std::vector<uint32_t> cbs;
+};
+
+ProgramBuffers GetProgramBuffers(tt_d2m_ns(D2MProgramDef_table_t) program) {
+  ProgramBuffers result;
+  auto args = tt_d2m_ns(D2MProgramDef_args(program));
+  auto written = tt_d2m_ns(D2MProgramDef_written_args(program));
+  const size_t count = flatbuffers_uint32_vec_len(args);
+  result.known = written != nullptr;
+  std::vector<uint8_t> is_written(count, result.known ? 0 : 1);
+  for (size_t j = 0; written && j < flatbuffers_uint32_vec_len(written); ++j) {
+    const uint32_t index = flatbuffers_uint32_vec_at(written, j);
+    if (index < count)
+      is_written[index] = 1;
+  }
+  auto add = [](std::vector<uint32_t> &list, uint32_t buffer) {
+    if (std::find(list.begin(), list.end(), buffer) == list.end())
+      list.push_back(buffer);
+  };
+  for (size_t i = 0; i < count; ++i) {
+    const uint32_t buffer = flatbuffers_uint32_vec_at(args, i);
+    if (buffer == TT_IREE_TTEX_D2M_NO_BUFFER)
+      continue;
+    if (is_written[i])
+      add(result.writes, buffer);
+    // Without written_args every buffer may also be read.
+    if (!result.known || !is_written[i])
+      add(result.reads, buffer);
+  }
+  auto cbs = tt_d2m_ns(D2MProgramDef_cb_buffers(program));
+  for (size_t i = 0; i < flatbuffers_uint32_vec_len(cbs); ++i)
+    add(result.cbs, flatbuffers_uint32_vec_at(cbs, i));
+  return result;
+}
+
+// Fold groups of the list when the inputs in `mask` are immutable. A program
+// folds when it only reads buffers of immutable inputs (staged on the device)
+// or of other folded programs, is the only writer of what it writes, writes
+// buffers nothing touched before, and uses its CBs alone. A folded result that
+// another program reads must be a DRAM buffer whose address is a runtime
+// argument; otherwise its producer (or input) does not fold.
+std::unique_ptr<D2MFoldPlan> BuildFoldPlan(
+    tt_d2m_ns(D2MProgramListDef_table_t) list,
+    const D2MProgramListState &state, uint64_t mask, bool log) {
+  auto buffer_defs = tt_d2m_ns(D2MProgramListDef_buffers(list));
+  auto programs = tt_d2m_ns(D2MProgramListDef_programs(list));
+  auto commands = tt_d2m_ns(D2MProgramListDef_commands(list));
+  const uint32_t buffer_count = tt_d2m_ns(D2MBufferDef_vec_len(buffer_defs));
+  const uint32_t command_count = tt_d2m_ns(D2MCommand_vec_len(commands));
+  const size_t input_count = state.input_stage.size();
+  const std::vector<BufferUses> uses = CollectBufferUses(list);
+  auto def_at = [&](uint32_t b) {
+    return tt_d2m_ns(D2MBufferDef_vec_at(buffer_defs, b));
+  };
+
+  std::vector<uint8_t> is_program(command_count, 0);
+  std::vector<ProgramBuffers> io(command_count);
+  std::vector<std::vector<uint32_t>> program_writers(buffer_count);
+  // Buffers whose address is a compile-time kernel argument somewhere.
+  std::vector<uint8_t> pinned(buffer_count, 0);
+  std::vector<uint8_t> buffer_args_only(command_count, 1);
+  for (uint32_t c = 0; c < command_count; ++c) {
+    const auto *command = tt_d2m_ns(D2MCommand_vec_at(commands, c));
+    if (command->type != tt_d2m_ns(D2MCommandType_ENQUEUE_PROGRAM))
+      continue;
+    auto program = tt_d2m_ns(D2MProgramDef_vec_at(programs, command->program));
+    is_program[c] = 1;
+    io[c] = GetProgramBuffers(program);
+    for (uint32_t w : io[c].writes)
+      program_writers[w].push_back(c);
+    auto args = tt_d2m_ns(D2MProgramDef_args(program));
+    auto kernels = tt_d2m_ns(D2MProgramDef_kernels(program));
+    for (size_t k = 0; k < tt_d2m_ns(D2MKernelDef_vec_len(kernels)); ++k) {
+      auto kernel = tt_d2m_ns(D2MKernelDef_vec_at(kernels, k));
+      auto ct = tt_d2m_ns(D2MKernelDef_ct_args(kernel));
+      for (size_t a = 0; a < tt_d2m_ns(D2MKernelArg_vec_len(ct)); ++a) {
+        const auto *arg = tt_d2m_ns(D2MKernelArg_vec_at(ct, a));
+        if (arg->type == tt_d2m_ns(D2MKernelArgType_BUFFER_ADDRESS) &&
+            arg->operand_index < flatbuffers_uint32_vec_len(args)) {
+          const uint32_t b = flatbuffers_uint32_vec_at(args, arg->operand_index);
+          if (b < buffer_count)
+            pinned[b] = 1;
+        }
+      }
+      // Only buffers feed a folded program: other argument kinds (scalars,
+      // global semaphores) could differ between dispatches.
+      for (auto list : {ct, tt_d2m_ns(D2MKernelDef_common_rt_args(kernel)),
+                        tt_d2m_ns(D2MKernelDef_rt_args(kernel))}) {
+        for (size_t a = 0; a < tt_d2m_ns(D2MKernelArg_vec_len(list)); ++a) {
+          switch (tt_d2m_ns(D2MKernelArg_vec_at(list, a))->type) {
+          case tt_d2m_ns(D2MKernelArgType_CB_PORT):
+          case tt_d2m_ns(D2MKernelArgType_BUFFER_ADDRESS):
+          case tt_d2m_ns(D2MKernelArgType_TENSOR_ACCESSOR_ARGS):
+          case tt_d2m_ns(D2MKernelArgType_LOCAL_SEMAPHORE):
+            break;
+          default:
+            buffer_args_only[c] = 0;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  std::vector<int32_t> staged_input(buffer_count, -1);
+  std::vector<std::vector<uint32_t>> input_stages(input_count);
+  for (size_t s = 0; s < state.stages.size(); ++s) {
+    const D2MStage &stage = state.stages[s];
+    if (stage.out)
+      continue;
+    staged_input[stage.device_buffer] = static_cast<int32_t>(stage.ordinal);
+    input_stages[stage.ordinal].push_back(static_cast<uint32_t>(s));
+  }
+  std::vector<uint8_t> excluded(input_count, 1);
+  for (size_t i = 0; i < input_count && i < 64; ++i) {
+    if (!((mask >> i) & 1) || input_stages[i].empty())
+      continue;
+    bool ok = true;
+    for (uint32_t s : input_stages[i]) {
+      const uint32_t b = state.stages[s].device_buffer;
+      ok &= program_writers[b].empty() && !pinned[b];
+    }
+    excluded[i] = ok ? 0 : 1;
+  }
+
+  auto is_dram = [&](uint32_t b) {
+    return tt_d2m_ns(D2MBufferDef_kind(def_at(b))) ==
+           tt_d2m_ns(D2MBufferKind_DRAM);
+  };
+  auto contains = [](const std::vector<uint32_t> &list, uint32_t value) {
+    return std::find(list.begin(), list.end(), value) != list.end();
+  };
+  std::vector<uint8_t> forced(command_count, 0), foldable(command_count, 0);
+  std::vector<uint8_t> derived(buffer_count, 0);
+  std::vector<uint32_t> producer(buffer_count, kNoCommand);
+  for (;;) {
+    std::fill(foldable.begin(), foldable.end(), 0);
+    std::fill(derived.begin(), derived.end(), 0);
+    std::fill(producer.begin(), producer.end(), kNoCommand);
+    for (size_t i = 0; i < input_count; ++i)
+      if (!excluded[i])
+        for (uint32_t s : input_stages[i])
+          derived[state.stages[s].device_buffer] = 1;
+    for (uint32_t c = 0; c < command_count; ++c) {
+      if (!is_program[c] || forced[c] || !io[c].known || io[c].writes.empty() ||
+          !buffer_args_only[c])
+        continue;
+      bool ok = true;
+      for (uint32_t r : io[c].reads)
+        ok &= derived[r] != 0;
+      for (uint32_t w : io[c].writes)
+        ok &= program_writers[w].size() == 1 && uses[w].readers.empty() &&
+              uses[w].writers.empty() && staged_input[w] < 0 && !pinned[w] &&
+              !uses[w].programs.empty() && uses[w].programs.front() == c;
+      for (uint32_t cb : io[c].cbs)
+        for (uint32_t user : uses[cb].programs)
+          ok &= user == c;
+      if (!ok)
+        continue;
+      foldable[c] = 1;
+      for (uint32_t w : io[c].writes) {
+        derived[w] = 1;
+        producer[w] = c;
+      }
+    }
+    bool changed = false;
+    for (uint32_t c = 0; c < command_count; ++c) {
+      if (!is_program[c] || foldable[c])
+        continue;
+      auto check = [&](uint32_t b) {
+        if (!derived[b])
+          return;
+        if (is_dram(b) && !pinned[b] && !contains(io[c].cbs, b) &&
+            !contains(io[c].writes, b))
+          return;
+        if (staged_input[b] >= 0 && !excluded[staged_input[b]]) {
+          excluded[staged_input[b]] = 1;
+          changed = true;
+        } else if (producer[b] != kNoCommand && !forced[producer[b]]) {
+          forced[producer[b]] = 1;
+          changed = true;
+        }
+      };
+      for (uint32_t b : io[c].reads)
+        check(b);
+      for (uint32_t b : io[c].writes)
+        check(b);
+      for (uint32_t b : io[c].cbs)
+        check(b);
+    }
+    if (!changed)
+      break;
+  }
+
+  // Components of folded programs and immutable inputs, joined by buffers.
+  std::vector<uint32_t> parent(buffer_count);
+  for (uint32_t b = 0; b < buffer_count; ++b)
+    parent[b] = b;
+  auto find = [&](uint32_t b) {
+    while (parent[b] != b)
+      b = parent[b] = parent[parent[b]];
+    return b;
+  };
+  auto join = [&](uint32_t a, uint32_t b) { parent[find(a)] = find(b); };
+  for (uint32_t c = 0; c < command_count; ++c) {
+    if (!foldable[c])
+      continue;
+    const uint32_t first = io[c].writes.front();
+    for (uint32_t b : io[c].reads)
+      join(b, first);
+    for (uint32_t b : io[c].writes)
+      join(b, first);
+  }
+  for (size_t i = 0; i < input_count; ++i)
+    if (!excluded[i])
+      for (uint32_t s : input_stages[i])
+        join(state.stages[s].device_buffer,
+             state.stages[input_stages[i].front()].device_buffer);
+
+  auto plan = std::make_unique<D2MFoldPlan>();
+  plan->mask = mask;
+  std::map<uint32_t, size_t> group_of;
+  auto group = [&](uint32_t b) -> D2MFoldGroup & {
+    auto [it, inserted] = group_of.emplace(find(b), plan->groups.size());
+    if (inserted)
+      plan->groups.emplace_back();
+    return plan->groups[it->second];
+  };
+  for (size_t i = 0; i < input_count; ++i) {
+    if (excluded[i])
+      continue;
+    D2MFoldGroup &g =
+        group(state.stages[input_stages[i].front()].device_buffer);
+    g.inputs.push_back(static_cast<uint32_t>(i));
+    g.stages.insert(g.stages.end(), input_stages[i].begin(),
+                    input_stages[i].end());
+  }
+  for (uint32_t c = 0; c < command_count; ++c)
+    if (foldable[c])
+      group(io[c].writes.front()).programs.push_back(c);
+  std::vector<uint8_t> in_frontier(buffer_count, 0);
+  for (uint32_t c = 0; c < command_count; ++c) {
+    if (!is_program[c] || foldable[c])
+      continue;
+    for (uint32_t b : io[c].reads) {
+      if (!derived[b] || in_frontier[b])
+        continue;
+      in_frontier[b] = 1;
+      D2MFoldGroup &g = group(b);
+      g.frontier.push_back(b);
+      uint64_t page_bytes = 0, size = 0;
+      DramPageLayout(def_at(b), &page_bytes, &size);
+      g.frontier_bytes += size;
+    }
+  }
+  if (log) {
+    size_t folded = 0, frontier = 0;
+    uint64_t bytes = 0;
+    for (const D2MFoldGroup &g : plan->groups) {
+      folded += g.programs.size();
+      frontier += g.frontier.size();
+      bytes += g.frontier_bytes;
+    }
+    std::fprintf(stderr,
+                 "tt-iree d2m: fold plan for immutable inputs 0x%llx: %zu "
+                 "groups, %zu of %zu programs folded, %zu resident buffers "
+                 "(%llu bytes per binding set)\n",
+                 (unsigned long long)mask, plan->groups.size(), folded,
+                 static_cast<size_t>(
+                     std::count(is_program.begin(), is_program.end(), 1)),
+                 frontier, (unsigned long long)bytes);
+  }
+  return plan;
+}
+
+// Rewrites the buffer-address arguments of a cached program for the buffers
+// that resident entries may replace.
+void PatchAddresses(
+    distributed::MeshWorkload &workload,
+    const std::vector<D2MAddressSlots> &slots,
+    const std::vector<uint8_t> &patchable,
+    const std::vector<distributed::MeshBuffer *> &subst,
+    const std::vector<std::shared_ptr<distributed::MeshBuffer>> &dev) {
+  auto address = [&](uint32_t b) {
+    distributed::MeshBuffer *buffer =
+        !subst.empty() && subst[b] ? subst[b] : dev[b].get();
+    return static_cast<uint32_t>(buffer->address());
+  };
+  auto any = [&](const std::vector<std::pair<uint32_t, uint32_t>> &list) {
+    for (const auto &slot : list)
+      if (patchable[slot.second])
+        return true;
+    return false;
+  };
+  metal::Program *program = nullptr;
+  for (const D2MAddressSlots &kernel : slots) {
+    if (any(kernel.common)) {
+      if (!program)
+        program = &workload.get_programs().begin()->second;
+      auto &args = metal::GetCommonRuntimeArgs(*program, kernel.kernel);
+      for (const auto &[position, b] : kernel.common)
+        if (patchable[b])
+          args[position] = address(b);
+    }
+    if (any(kernel.rt)) {
+      if (!program)
+        program = &workload.get_programs().begin()->second;
+      for (const metal::CoreCoord &core : kernel.cores) {
+        auto &args = metal::GetRuntimeArgs(*program, kernel.kernel, core);
+        for (const auto &[position, b] : kernel.rt)
+          if (patchable[b])
+            args[position] = address(b);
+      }
+    }
+  }
 }
 
 } // namespace tt_d2m
@@ -971,6 +1334,7 @@ static iree_status_t iree_hal_tt_run_d2m_program_list(
     state->host.resize(buffer_count);
     state->device.resize(buffer_count);
     state->workloads.resize(command_count);
+    state->address_slots.resize(command_count);
   }
   auto &host = state->host;
   auto &dev = state->device;
@@ -1042,6 +1406,15 @@ static iree_status_t iree_hal_tt_run_d2m_program_list(
       state->owners.push_back(std::move(buffer.owner));
     dev[index] = std::move(buffer.mesh);
   };
+  auto inputs = tt_d2m_ns(D2MProgramListDef_inputs(list));
+  auto input_bindings = tt_d2m_ns(D2MProgramListDef_input_bindings(list));
+
+  // Resident constants for this dispatch: skipped commands and stages, and
+  // the entry buffers that replace frontier buffers (empty without a plan).
+  std::vector<uint8_t> fold_skip, stage_skip;
+  std::vector<distributed::MeshBuffer *> subst;
+  uint32_t groups_resident = 0, groups_made = 0;
+
   auto enqueue_stage = [&](D2MStage &stage,
                            const tt_d2m_ns(D2MBindingRef_t) *binding)
       -> iree_status_t {
@@ -1052,12 +1425,113 @@ static iree_status_t iree_hal_tt_run_d2m_program_list(
     }
     iree_hal_buffer_ref_t ref;
     IREE_RETURN_IF_ERROR(resolve(binding, &ref));
-    return EnqueueStage(cq, stage, ref);
+    distributed::MeshBuffer *target =
+        !subst.empty() && subst[stage.device_buffer]
+            ? subst[stage.device_buffer]
+            : dev[stage.device_buffer].get();
+    return EnqueueStage(cq, stage, ref, static_cast<uint32_t>(target->address()));
+  };
+
+  // Finds the fold plan for this dispatch's immutable inputs and, per group,
+  // the resident entry of its bindings (made if missing and within budget).
+  auto prepare_resident = [&]() -> iree_status_t {
+    const size_t input_count = state->input_stage.size();
+    std::vector<iree_hal_buffer_ref_t> refs(input_count);
+    uint64_t mask = 0;
+    for (size_t i = 0; i < input_count && i < 64; ++i) {
+      if (state->input_stage[i] < 0)
+        continue;
+      IREE_RETURN_IF_ERROR(resolve(
+          tt_d2m_ns(D2MBindingRef_vec_at(input_bindings, i)), &refs[i]));
+      if (ImmutableBinding(refs[i]))
+        mask |= uint64_t{1} << i;
+    }
+    D2MFoldPlan *plan = nullptr;
+    for (auto &candidate : state->fold_plans)
+      if (candidate->mask == mask)
+        plan = candidate.get();
+    if (!plan) {
+      state->fold_plans.push_back(BuildFoldPlan(list, *state, mask, log));
+      plan = state->fold_plans.back().get();
+      state->patchable.resize(buffer_count, 0);
+      for (const D2MFoldGroup &group : plan->groups)
+        for (uint32_t b : group.frontier)
+          state->patchable[b] = 1;
+    }
+    if (plan->groups.empty())
+      return iree_ok_status();
+    fold_skip.assign(command_count, 0);
+    stage_skip.assign(state->stages.size(), 0);
+    subst.assign(buffer_count, nullptr);
+    const uint64_t limit = iree::hal::tenstorrent::D2MResidentLimitBytes();
+    for (D2MFoldGroup &group : plan->groups) {
+      std::vector<uint64_t> key;
+      for (uint32_t i : group.inputs) {
+        key.push_back(reinterpret_cast<uintptr_t>(
+            iree_hal_buffer_allocated_buffer(refs[i].buffer)));
+        key.push_back(iree_hal_buffer_byte_offset(refs[i].buffer) +
+                      refs[i].offset);
+        key.push_back(refs[i].length);
+      }
+      D2MResidentEntry *entry = nullptr;
+      auto found = group.entries.find(key);
+      if (found != group.entries.end()) {
+        entry = found->second.get();
+        for (uint32_t c : group.programs)
+          fold_skip[c] = 1;
+        for (uint32_t s : group.stages)
+          stage_skip[s] = 1;
+        ++groups_resident;
+      } else if (iree::hal::tenstorrent::D2MResidentBytes() +
+                     group.frontier_bytes <=
+                 limit) {
+        auto made = std::make_unique<D2MResidentEntry>();
+        try {
+          for (uint32_t b : group.frontier) {
+            DeviceBuffer buffer = CreateDeviceBuffer(
+                mesh, tt_d2m_ns(D2MBufferDef_vec_at(buffer_defs, b)));
+            if (buffer.owner)
+              made->owners.push_back(std::move(buffer.owner));
+            made->buffers.push_back(std::move(buffer.mesh));
+          }
+        } catch (const std::exception &e) {
+          if (log)
+            std::fprintf(stderr,
+                         "tt-iree d2m: no resident entry (%s); the group "
+                         "runs\n",
+                         e.what());
+          made.reset();
+        }
+        if (made) {
+          made->bytes = group.frontier_bytes;
+          iree::hal::tenstorrent::D2MResidentBytes() += made->bytes;
+          for (uint32_t i : group.inputs) {
+            iree_hal_buffer_t *allocated =
+                iree_hal_buffer_allocated_buffer(refs[i].buffer);
+            iree_hal_buffer_retain(allocated);
+            made->retained.push_back(allocated);
+          }
+          entry = made.get();
+          if (log)
+            std::fprintf(stderr,
+                         "tt-iree d2m: resident entry %zu of a %zu-input "
+                         "group: %llu bytes (%llu bytes in all entries)\n",
+                         group.entries.size(), group.inputs.size(),
+                         (unsigned long long)entry->bytes,
+                         (unsigned long long)
+                             iree::hal::tenstorrent::D2MResidentBytes().load());
+          group.entries.emplace(std::move(key), std::move(made));
+          ++groups_made;
+        }
+      }
+      if (entry)
+        for (size_t k = 0; k < group.frontier.size(); ++k)
+          subst[group.frontier[k]] = entry->buffers[k].get();
+    }
+    return iree_ok_status();
   };
 
   // Inputs on host staging: HAL bindings -> dense host staging buffers.
-  auto inputs = tt_d2m_ns(D2MProgramListDef_inputs(list));
-  auto input_bindings = tt_d2m_ns(D2MProgramListDef_input_bindings(list));
   for (size_t i = 0; i < flatbuffers_uint32_vec_len(inputs); ++i) {
     if (state->input_stage[i] >= 0)
       continue;
@@ -1090,8 +1564,13 @@ static iree_status_t iree_hal_tt_run_d2m_program_list(
           create_buffer(command->dst);
       }
     }
-    for (D2MStage &stage : state->stages) {
-      if (stage.out)
+    if (state->resident_allowed &&
+        iree::hal::tenstorrent::D2MResidentLimitBytes() > 0) {
+      IREE_RETURN_IF_ERROR(prepare_resident());
+    }
+    for (size_t s = 0; s < state->stages.size(); ++s) {
+      D2MStage &stage = state->stages[s];
+      if (stage.out || (!stage_skip.empty() && stage_skip[s]))
         continue;
       IREE_RETURN_IF_ERROR(enqueue_stage(
           stage, tt_d2m_ns(D2MBindingRef_vec_at(input_bindings,
@@ -1099,7 +1578,7 @@ static iree_status_t iree_hal_tt_run_d2m_program_list(
     }
 
     for (size_t c = 0; c < command_count; ++c) {
-      if (state->skip_command[c])
+      if (state->skip_command[c] || (!fold_skip.empty() && fold_skip[c]))
         continue;
       const auto *command = tt_d2m_ns(D2MCommand_vec_at(commands, c));
       const uint32_t src = command->src, dst = command->dst;
@@ -1152,14 +1631,18 @@ static iree_status_t iree_hal_tt_run_d2m_program_list(
         if (!workload) {
           const Clock::time_point t_build = Clock::now();
           metal::Program program;
+          state->address_slots[c].clear();
           IREE_RETURN_IF_ERROR(BuildProgram(
               tt_d2m_ns(D2MProgramDef_vec_at(programs, command->program)),
-              buffer_defs, dev, &program));
+              buffer_defs, dev, &program, &state->address_slots[c]));
           workload = std::make_unique<distributed::MeshWorkload>();
           workload->add_program(distributed::MeshCoordinateRange(mesh->shape()),
                                 std::move(program));
           build_time += Clock::now() - t_build;
         }
+        if (!state->patchable.empty())
+          PatchAddresses(*workload, state->address_slots[c], state->patchable,
+                         subst, dev);
         distributed::EnqueueMeshWorkload(*cq, *workload, /*blocking=*/false);
         break;
       }
@@ -1216,10 +1699,12 @@ static iree_status_t iree_hal_tt_run_d2m_program_list(
     const Clock::time_point t_end = Clock::now();
     std::fprintf(stderr,
                  "tt-iree d2m: timing cached=%d device_only=%d waited=%d "
+                 "resident=%u new_resident=%u "
                  "stage_in_us=%lld build_us=%lld execute_us=%lld "
                  "stage_out_us=%lld total_us=%lld\n",
                  state->ready ? 1 : 0, state->device_only ? 1 : 0,
-                 wait ? 1 : 0, (long long)us(t_staged_in - t_start),
+                 wait ? 1 : 0, groups_resident, groups_made,
+                 (long long)us(t_staged_in - t_start),
                  (long long)us(build_time),
                  (long long)us(t_executed - t_staged_in - build_time),
                  (long long)us(t_end - t_executed),
@@ -1248,6 +1733,7 @@ static iree_status_t iree_hal_tt_execute_d2m_program_list(
   auto *cache = static_cast<D2MProgramCache *>(params->d2m_program_cache);
   if (cache && iree::hal::tenstorrent::D2MProgramCacheEnabled()) {
     state = cache->state;
+    state->resident_allowed = true;
     if (!cache->registered) {
       std::lock_guard<std::mutex> lock(device->d2m_states_mutex);
       device->d2m_states.push_back(state);

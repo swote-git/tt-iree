@@ -19,12 +19,17 @@ The cases cover the D2M boundary forms and fixes:
 - linear_t_relu: a transposed-B matmul wider than the grid has rows, and relu
   as cmpf + select (adapter rewrites).
 - rmsnorm: math.fpowi in a reduction body (adapter rewrite).
+- resident_weights: a generated module whose weights are constants, so IREE
+  binds them to immutable buffers. One matmul export runs with W1, W2, a
+  runtime input and W1 again; the last call must reuse W1's resident tilized
+  copy (checked with TT_IREE_D2M_TIMING).
 """
 
 import argparse
 import math
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 
@@ -155,6 +160,51 @@ def case_rmsnorm(rng):
     return [("32x64", x), ("64", g)], ref, 1e-2
 
 
+MATMUL_64X128X128 = """
+func.func private @matmul(%a: tensor<64x128xbf16>, %w: tensor<128x128xbf16>) -> tensor<64x128xbf16> {
+  %zero = arith.constant 0.000000e+00 : f32
+  %e = tensor.empty() : tensor<64x128xf32>
+  %acc = linalg.fill ins(%zero : f32) outs(%e : tensor<64x128xf32>) -> tensor<64x128xf32>
+  %mm = linalg.matmul ins(%a, %w : tensor<64x128xbf16>, tensor<128x128xbf16>) outs(%acc : tensor<64x128xf32>) -> tensor<64x128xf32>
+  %eb = tensor.empty() : tensor<64x128xbf16>
+  %r = linalg.generic {indexing_maps = [affine_map<(d0, d1) -> (d0, d1)>, affine_map<(d0, d1) -> (d0, d1)>], iterator_types = ["parallel", "parallel"]}
+      ins(%mm : tensor<64x128xf32>) outs(%eb : tensor<64x128xbf16>) {
+  ^bb0(%x: f32, %o: bf16):
+    %t = arith.truncf %x : f32 to bf16
+    linalg.yield %t : bf16
+  } -> tensor<64x128xbf16>
+  return %r : tensor<64x128xbf16>
+}
+"""
+
+
+def dense_bf16(values, shape):
+    data = struct.pack("<" + "H" * len(values), *map(bf16_bits, values))
+    return f'dense<"0x{data.hex().upper()}"> : tensor<{shape}xbf16>'
+
+
+def case_resident_weights(rng):
+    x = rng.uniform(64 * 128, 1.0)
+    v = rng.uniform(128 * 128, 1.0 / math.sqrt(128))
+    w1 = rng.uniform(128 * 128, 1.0 / math.sqrt(128))
+    w2 = rng.uniform(128 * 128, 1.0 / math.sqrt(128))
+    module = f"""
+func.func @resident_weights(%x: tensor<64x128xbf16>, %v: tensor<128x128xbf16>) -> tensor<64x128xbf16> {{
+  %w1 = arith.constant {dense_bf16(w1, "128x128")}
+  %w2 = arith.constant {dense_bf16(w2, "128x128")}
+  %0 = call @matmul(%x, %w1) : (tensor<64x128xbf16>, tensor<128x128xbf16>) -> tensor<64x128xbf16>
+  %1 = call @matmul(%0, %w2) : (tensor<64x128xbf16>, tensor<128x128xbf16>) -> tensor<64x128xbf16>
+  %2 = call @matmul(%1, %v) : (tensor<64x128xbf16>, tensor<128x128xbf16>) -> tensor<64x128xbf16>
+  %3 = call @matmul(%2, %w1) : (tensor<64x128xbf16>, tensor<128x128xbf16>) -> tensor<64x128xbf16>
+  return %3 : tensor<64x128xbf16>
+}}
+{MATMUL_64X128X128}"""
+    t = x
+    for w in (w1, w2, v, w1):
+        t = [bf16(value) for value in matmul(t, w, 64, 128, 128)]
+    return [("64x128", x), ("128x128", v)], t, 1e-2, module
+
+
 CASES = {
     "silu_gate": case_silu_gate,
     "gelu": case_gelu,
@@ -163,6 +213,7 @@ CASES = {
     "odd_rows": case_odd_rows,
     "linear_t_relu": case_linear_t_relu,
     "rmsnorm": case_rmsnorm,
+    "resident_weights": case_resident_weights,
 }
 
 
@@ -191,19 +242,31 @@ def main():
 
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    vmfb = out_dir / "d2m_ops.vmfb"
-    subprocess.run(
-        [args.iree_compile, str(SOURCE), "--iree-hal-target-backends=tenstorrent",
-         "--iree-tenstorrent-device-id=p100a", "--iree-tenstorrent-d2m=all",
-         "-o", str(vmfb)],
-        check=True)
 
-    env = dict(os.environ, TT_IREE_LOG_DISPATCH="1")
+    def compile_module(source, vmfb):
+        subprocess.run(
+            [args.iree_compile, str(source), "--iree-hal-target-backends=tenstorrent",
+             "--iree-tenstorrent-device-id=p100a", "--iree-tenstorrent-d2m=all",
+             "-o", str(vmfb)],
+            check=True)
+
+    vmfb = out_dir / "d2m_ops.vmfb"
+    compile_module(SOURCE, vmfb)
+
+    env = dict(os.environ, TT_IREE_LOG_DISPATCH="1", TT_IREE_D2M_TIMING="1")
     failures = []
-    for index, name in enumerate(args.case or CASES):
-        inputs, ref, tolerance = CASES[name](Random(0x5eed + index))
+    for index, name in enumerate(CASES):
+        if args.case and name not in args.case:
+            continue
+        inputs, ref, tolerance, *module = CASES[name](Random(0x5eed + index))
+        case_vmfb = vmfb
+        if module:
+            source = out_dir / f"{name}.mlir"
+            source.write_text(module[0])
+            case_vmfb = out_dir / f"{name}.vmfb"
+            compile_module(source, case_vmfb)
         command = [args.iree_run_module, "--device=tenstorrent",
-                   f"--module={vmfb}", f"--function={name}"]
+                   f"--module={case_vmfb}", f"--function={name}"]
         for i, (shape, values) in enumerate(inputs):
             path = out_dir / f"{name}.in{i}.bin"
             write_bf16(path, values)
@@ -220,13 +283,19 @@ def main():
                  if "tt-iree: dispatch" in line and "kind=" in line]
         require(kinds and all(k == D2M_DISPATCH_KIND for k in kinds),
                 f"{name}: expected only D2M dispatches, got kinds {kinds}")
+        resident = sum(int(m) for m in re.findall(r" resident=(\d+)", run.stderr))
+        if name == "resident_weights":
+            # W1's second call; its first call and W2's make new entries.
+            require(resident >= 1,
+                    f"{name}: no dispatch reused a resident constant")
         out = read_bf16(out_path)
         require(len(out) == len(ref), f"{name}: {len(out)} results, expected {len(ref)}")
         nonfinite = sum(1 for v in out if not math.isfinite(v))
         error = rel_l2(out, ref) if nonfinite == 0 else math.inf
         ok = error <= tolerance
-        print(f"{name}: dispatches={len(kinds)} rel_l2={error:.3e} "
-              f"tolerance={tolerance:.0e} {'ok' if ok else 'FAIL'}", flush=True)
+        print(f"{name}: dispatches={len(kinds)} resident={resident} "
+              f"rel_l2={error:.3e} tolerance={tolerance:.0e} "
+              f"{'ok' if ok else 'FAIL'}", flush=True)
         if not ok:
             failures.append(name)
     require(not failures, f"failed: {', '.join(failures)}")
